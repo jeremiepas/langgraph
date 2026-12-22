@@ -2453,3 +2453,45 @@ plumbing for attaching a stream to a run configuration (`addConfigHandler`, `con
 and time-ordered UUID v7 identifiers (`uuid7`, `uuid7FromNanos`, also exported by
 `LangChain.Core.Utils.Uuid`). Run identifiers issued by the callback manager are UUID v7 too.
 
+## Schema Declaration and Agent Builder
+
+The state‑graph layer lets callers describe a graph as a schema, instantiate a runtime state, and
+assemble agents out of modulable pieces.  The public API mirrors the structure of the Python
+`langgraph.graph` package and is documented in the Haddock exports of the following modules:
+
+- **`LangGraph.Graph.Schema`** – Declares the nodes, their types and the channels they
+  read/write, building a *graph schema* that can later be replayed or forked.
+- **`LangGraph.Graph.State`** – Holds the mutable state of a run: channel values,
+  the stack of active nodes and the list of messages that have been emitted.  This is
+  what a checkpoint saver needs to resume a run.
+- **`LangGraph.Graph.Message`** – Re‑exports the message, role and tool‑call types from
+  `LangChain.Core.Messages.Types`, so a graph writes and reads plain chat‑model
+  messages.
+- **`LangGraph.Runtime`** – Drives a graph step‑by‑step, applies node semantics and
+  pushes the result back into the schema’s channels.  All state transitions are
+  pure and thread‑safe, and errors are surfaced through `LangGraph.Errors`.
+
+### Prebuilt Agent Layer
+
+`LangGraph.Prebuilt` offers a collection of convenience constructors that turn a graph
+schema and a runnable implementation into an end‑to‑end *agent*.  Each helper lives in
+its own module so a user can compose only the parts they need:
+
+- **`LangGraph.Prebuilt.Model`** – A node that runs a chat model and returns its output.
+- **`LangGraph.Prebuilt.Tool`** – Wraps the built‑in tools of `LangChain.Core.Tools`
+  so a node can make a tool call.
+- **`LangGraph.Prebuilt.ToolNode`** – Answers tool calls made by a previous step
+  and writes the replies back to the graph state.
+- **`LangGraph.Prebuilt.Agent`** – The full agent loop (model → tool calls →
+  tool node) that keeps running until the model produces an answer without a call.
+- **`LangGraph.Prebuilt.Validation`** – Guards that run before and after a
+  step, allowing a schema to reject a state that cannot progress.
+- **`LangGraph.Prebuilt.Interrupt`** – Pauses a run, stores the current state
+  and lets the caller resume later.
+
+These helpers expose a tiny API (`runAgent`, `runTool`, …) that hides the more
+complex channel bookkeeping from the caller.
+
+The new layer is fully typed, effect‑free, and is designed to be a direct drop‑in
+replacement for the Python `langgraph.graph` module in Haskell projects.
+

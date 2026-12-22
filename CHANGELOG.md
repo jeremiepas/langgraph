@@ -8,6 +8,7 @@ breaks, `C` when something is added and `D` for a fix.
 
 - Add the shared engine types, the run configuration, the retry policy and the cache key.
 - Add channels, the channel declaration, checkpoint building and channel errors.
+- Add the state graph type hierarchy, the message state and the prebuilt agent types.
 
 ## 0.1.0.0
 
