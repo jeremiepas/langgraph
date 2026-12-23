@@ -177,8 +177,19 @@ library
                   , LangGraph.Checkpoint.Sqlite.Delta
                   , LangGraph.Checkpoint.Sqlite.Utils
                   , LangGraph.Errors
+                  , LangGraph.Graph.Message
+                  , LangGraph.Graph.Schema
+                  , LangGraph.Graph.State
                   , LangGraph.Interrupt
+                  , LangGraph.Prebuilt
+                  , LangGraph.Prebuilt.Agent
+                  , LangGraph.Prebuilt.Interrupt
+                  , LangGraph.Prebuilt.Model
+                  , LangGraph.Prebuilt.Tool
+                  , LangGraph.Prebuilt.ToolNode
+                  , LangGraph.Prebuilt.Validation
                   , LangGraph.Retry
+                  , LangGraph.Runtime
                   , LangGraph.Store.Base
                   , LangGraph.Store.Base.Embed
                   , LangGraph.Store.Filter
