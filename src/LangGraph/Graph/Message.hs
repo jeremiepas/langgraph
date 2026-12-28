@@ -2,7 +2,7 @@
 -- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The message roles, statuses and values.
+-- | The message roles, statuses and the add-messages reducer.
 --
 -- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
 --
@@ -52,8 +52,16 @@ module LangGraph.Graph.Message
   -- ^ Convert a message to a chunk of its own type.
   , addMessageChunk
   -- ^ Add message chunks of one type into the first chunk.
+  , MessageUpdate (..)
+  -- ^ The shape of one update a caller writes to a message list.
+  , addMessages
+  -- ^ The add-messages reducer over a message list.
   ) where
 
+import Data.List (findIndex)
+import qualified Data.Set as Set
+import Data.Text (Text)
+import LangChain.Core.Messages.Base (MessageError (..))
 import LangChain.Core.Messages.Types
   ( Message (..)
   , MessageChunk (..)
@@ -77,3 +85,57 @@ import LangChain.Core.Messages.Types
   , messageToChunk
   , addMessageChunk
   )
+
+-- | One update a caller writes to a message list.
+--
+-- A message update carries a message to append, or to replace in place when
+-- its identifier is already present; a removal marker names the identifier of
+-- the message it removes; the removal-all marker drops everything written
+-- before it in the same update and keeps only the messages written after it.
+data MessageUpdate
+  = -- | A message to append, or to replace in place when its identifier is
+    --   already present.
+    MessageUpdateMessage Message
+  | -- | A removal marker for the identifier of one message.
+    MessageUpdateRemove Text
+  | -- | The removal-all marker.
+    MessageUpdateRemoveAll
+  deriving stock (Eq, Show)
+
+-- | The add-messages reducer.
+--
+-- Starting from the previous list, the reducer appends messages whose
+-- identifier is new, replaces in place a message whose identifier already
+-- exists, removes a message whose identifier exists when the update carries a
+-- removal marker, and removes nothing when the same removal is repeated. A
+-- removal marker for an identifier that is absent fails with an error that
+-- names the identifier. A removal-all marker drops everything written before
+-- it in the same update and keeps only the messages written after it. The
+-- reducer accepts an empty list on either side, accepts a single message in
+-- place of a list, and returns a new list without changing its inputs.
+addMessages :: [Message] -> [MessageUpdate] -> Either MessageError [Message]
+addMessages previous updates = go previous Set.empty updates
+  where
+    go current _removed [] = Right current
+    go current removed (update : rest) = case update of
+      MessageUpdateRemoveAll ->
+        go [] removed rest
+      MessageUpdateRemove identifier ->
+        case findIndex (\message -> messageId message == Just identifier) current of
+          Just _ ->
+            let kept = filter (\message -> messageId message /= Just identifier) current
+             in go kept (Set.insert identifier removed) rest
+          Nothing
+            | Set.member identifier removed -> go current removed rest
+            | otherwise ->
+                Left (MessageError ("Deletion of id " <> identifier <> " not found"))
+      MessageUpdateMessage message ->
+        case messageId message of
+          Nothing -> go (current ++ [message]) removed rest
+          Just identifier ->
+            case findIndex (\candidate -> messageId candidate == Just identifier) current of
+              Just index ->
+                let before = take index current
+                    after = drop (index + 1) current
+                 in go (before ++ (message : after)) removed rest
+              Nothing -> go (current ++ [message]) removed rest
