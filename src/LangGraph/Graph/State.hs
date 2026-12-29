@@ -87,13 +87,31 @@ module LangGraph.Graph.State
   -- ^ Add an edge from a node to @__end__@.
   , validateGraph
   -- ^ Validate a builder and the interrupt node names before compile.
+  , NodeInput (..)
+  -- ^ The state fields a compiled node reads.
+  , CompiledNode (..)
+  -- ^ A node wired to its trigger channel, its writes and resolved policies.
+  , CompiledBranch (..)
+  -- ^ A conditional edge wired to its branch channel.
+  , CompiledGraph (..)
+  -- ^ The compiled, runnable form of a builder.
+  , branchToChannel
+  -- ^ The name of the @branch:to:<node>@ channel of a node.
+  , branchChannel
+  -- ^ The name of the branch channel of a conditional edge.
+  , joinChannel
+  -- ^ The name of the barrier channel of a join.
+  , startChannel
+  -- ^ The name of the start channel.
+  , compileGraph
+  -- ^ Validate and compile a builder.
   ) where
 
 import Data.Aeson (Value)
 import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as Text
-import LangGraph.Graph.Schema (GraphSchema)
+import LangGraph.Graph.Schema (GraphSchema, FieldInfo (..), schemaChannels)
 import LangGraph.Types (CachePolicy, RetryPolicy, TimeoutPolicy)
 
 -- | The body of a node: it reads the state and returns a partial update as JSON.
@@ -425,3 +443,109 @@ validateGraph interrupts g = do
     known n special
       | n == special || isJust (lookup n (sgNodes g)) = Right ()
       | otherwise = Left (UnknownNode n)
+
+-- | The state fields a compiled node reads: the channel fields of the state
+--   schema, in order.
+newtype NodeInput = NodeInput
+  { -- | The names of the fields the node receives.
+    inputFields :: [Text]
+  }
+  deriving stock (Eq, Show)
+
+-- | A node wired for the run: it is triggered by its @branch:to:<node>@
+--   channel (and by the barrier channel of every join that targets it), it
+--   writes the @branch:to:<target>@ channel of every plain edge leaving it and
+--   the barrier channel of every join it belongs to, and it carries the
+--   policies resolved against the builder defaults.
+data CompiledNode s = CompiledNode
+  { -- | The channels that trigger the node.
+    cnTriggers :: [Text]
+  , -- | The channels the node writes when it completes.
+    cnWrites :: [Text]
+  , -- | What the node reads from the state.
+    cnInput :: NodeInput
+  , -- | The node with its policies resolved.
+    cnNode :: StateNode s
+  }
+
+-- | A conditional edge wired for the run: its source, its branch channel and
+--   the @branch:to:<target>@ channels it may write (all node channels when
+--   there is no path map).
+data CompiledBranch s = CompiledBranch
+  { -- | The source of the branch.
+    cbSource :: Text
+  , -- | The branch channel.
+    cbChannel :: Text
+  , -- | The channels a route may write; absent without a path map.
+    cbTargets :: Maybe [Text]
+  , -- | The branch specification.
+    cbSpec :: BranchSpec s
+  }
+
+-- | A compiled graph: the schema, the start channel and its writes, the
+--   nodes, one branch channel for each conditional edge and one barrier
+--   channel for each join.
+data CompiledGraph s u c = CompiledGraph
+  { -- | The state, input, output and context schemas.
+    cgSchema :: GraphSchema s u c
+  , -- | The start channel.
+    cgStartChannel :: Text
+  , -- | The channels written by the edges leaving @__start__@.
+    cgStartWrites :: [Text]
+  , -- | The compiled nodes in registration order.
+    cgNodes :: [(Text, CompiledNode s)]
+  , -- | The compiled conditional edges.
+    cgBranches :: [CompiledBranch s]
+  , -- | The barrier channels, one per join, with the sources each waits for.
+    cgBarriers :: [(Text, [Text])]
+  }
+
+-- | The name of the channel that triggers a node.
+branchToChannel :: Text -> Text
+branchToChannel n = "branch:to:" <> n
+
+-- | The name of the branch channel of a conditional edge on a source.
+branchChannel :: Text -> Text -> Text
+branchChannel source name = "branch:" <> source <> ":" <> name
+
+-- | The name of the barrier channel of a join.
+joinChannel :: [Text] -> Text -> Text
+joinChannel sources target = "join:" <> Text.intercalate "+" sources <> ":" <> target
+
+-- | The name of the start channel.
+startChannel :: Text
+startChannel = startNode
+
+-- | Validate a builder (see 'validateGraph') and compile it. The interrupt
+--   lists are checked against the nodes. Plain edges write the target's
+--   trigger channel, joins write a barrier channel that also triggers the
+--   target, and builder defaults fill only the policies a node leaves unset.
+compileGraph :: [Text] -> StateGraph s u c -> Either StateGraphError (CompiledGraph s u c)
+compileGraph interrupts g = do
+  validateGraph interrupts g
+  pure
+    CompiledGraph
+      { cgSchema = sgSchema g
+      , cgStartChannel = startChannel
+      , cgStartWrites = edgeWrites startNode
+      , cgNodes = [(n, wire n x) | (n, x) <- resolvedNodes g]
+      , cgBranches =
+          [ CompiledBranch s (branchChannel s (branchName b)) (targets b) b
+          | (s, b) <- sgBranches g
+          ]
+      , cgBarriers = [(joinChannel ss t, ss) | (ss, t) <- sgJoins g]
+      }
+  where
+    input = NodeInput (map infoName (schemaChannels (sgSchema g)))
+    edgeWrites src = [branchToChannel t | (s, t) <- sgEdges g, s == src, t /= endNode]
+    wire n x =
+      CompiledNode
+        { cnTriggers =
+            branchToChannel n : [joinChannel ss t | (ss, t) <- sgJoins g, t == n]
+        , cnWrites = edgeWrites n ++ [joinChannel ss t | (ss, t) <- sgJoins g, n `elem` ss]
+        , cnInput = input
+        , cnNode = x
+        }
+    targets b = case branchPathMap b of
+      Nothing -> Nothing
+      Just (PathMap m) -> Just [branchToChannel t | (_, t) <- m, t /= endNode]

@@ -151,5 +151,39 @@ spec = describe "LangGraph.Graph.State" $ do
       `shouldBe` Left (UnknownBranchTarget "agent" "pick" "ghost")
     validateGraph [] (ok (addDeferredNode "later" deferredNode g))
       `shouldBe` Left (NodeWithoutBody "later")
+  it "a compiled graph carries the reserved channels" $ do
+    let b = BranchSpec "route" (\_ -> pure ["a"]) (Just (PathMap [("a", "a"), ("e", "__end__")]))
+        g0 = ok (addNode "a" (stateNode body) withAgent)
+        g1 = ok (addNode "b" (stateNode body) g0)
+        g2 = ok (addNode "c" (stateNode body) g1)
+        g3 = ok (addConditionalEdges "agent" b g2)
+        g = ok (addJoin ["a", "b"] "c" (ok (addEdge "a" "b" (ok (setEntryPoint "a" g3)))))
+    case compileGraph [] g of
+      Left e -> expectationFailure (show e)
+      Right cg -> do
+        cgStartChannel cg `shouldBe` "__start__"
+        cgStartWrites cg `shouldBe` ["branch:to:a"]
+        map cbChannel (cgBranches cg) `shouldBe` ["branch:agent:route"]
+        map cbTargets (cgBranches cg) `shouldBe` [Just ["branch:to:a"]]
+        cgBarriers cg `shouldBe` [("join:a+b:c", ["a", "b"])]
+        let node n = maybe (error "no node") id (lookup n (cgNodes cg))
+        cnTriggers (node "a") `shouldBe` ["branch:to:a"]
+        cnWrites (node "a") `shouldBe` ["branch:to:b", "join:a+b:c"]
+        cnTriggers (node "c") `shouldBe` ["branch:to:c", "join:a+b:c"]
+        cnInput (node "a") `shouldBe` NodeInput []
+  it "compile refuses an invalid builder" $ do
+    e <- failure (either Left (const (Right ())) (compileGraph [] withAgent))
+    e `shouldBe` MissingEntryPoint
+  it "a node that leaves a policy unset receives the builder default" $ do
+    let own = ok' (mkTimeoutPolicy (Just 1) Nothing)
+        dflt = ok' (mkTimeoutPolicy (Just 9) Nothing)
+        g0 = ok (addNode "own" (stateNode body) {nodeTimeout = Just own} (newStateGraph schema))
+        g1 = ok (addNode "plain" (stateNode body) g0)
+        g = setNodeDefaults noDefaults {defaultTimeout = Just dflt} (ok (setEntryPoint "own" g1))
+    case compileGraph [] g of
+      Left e -> expectationFailure (show e)
+      Right cg ->
+        [(n, nodeTimeout (cnNode x)) | (n, x) <- cgNodes cg]
+          `shouldBe` [("own", Just own), ("plain", Just dflt)]
   where
     ok' =either (error . show) id
