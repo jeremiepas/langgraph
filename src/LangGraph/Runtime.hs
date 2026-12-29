@@ -18,6 +18,7 @@ module LangGraph.Runtime
   , RunControl (..)
   , defaultRuntime
   , runtimeFromConfig
+  , configWithRuntime
   , mergeRuntime
   , RuntimeOverrides (..)
   , noOverrides
@@ -63,6 +64,15 @@ runtimeFromConfig config = fromMaybe fromParts (configRuntime config)
       { runtimeStore = configStore config
       , runtimeStreamWriter = configStreamWriter config
       }
+
+-- | Place a run-scoped runtime in a configuration so that a node body reading
+-- 'runtimeFromConfig' sees it. The runtime is merged over the one the
+-- configuration already carries (or over the one built from its store and
+-- writer), so the run-scoped fields win and absent ones erase nothing. The
+-- invoke and stream entry points call this before a node body runs.
+configWithRuntime :: Runtime -> RunConfig -> RunConfig
+configWithRuntime runtime config =
+  config { configRuntime = Just (mergeRuntime (runtimeFromConfig config) runtime) }
 
 -- | Merge two runtimes: the second one's fields win when it provides them, and
 -- an absent context, store, previous value, execution information or control

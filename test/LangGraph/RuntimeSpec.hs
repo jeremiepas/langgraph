@@ -2,7 +2,7 @@ module LangGraph.RuntimeSpec (spec) where
 
 import qualified Data.Aeson as Aeson
 import Data.Maybe (isJust, isNothing)
-import Data.IORef (newIORef)
+import Data.IORef (modifyIORef, newIORef, readIORef)
 import Data.List (isInfixOf)
 import LangGraph.Runtime
 import LangGraph.Types (RunConfig (..))
@@ -88,6 +88,24 @@ spec = describe "LangGraph.Runtime declarations" $ do
     runtimePrevious cleared `shouldBe` Just (Aeson.Number 1)
     runtimeContext replaced `shouldBe` Just (Aeson.String "abc")
     runtimePrevious replaced `shouldBe` Just (Aeson.Number 2)
+  it "a node reads the run-scoped context, writer and execution info from the configuration" $ do
+    written <- newIORef []
+    let runtime = defaultRuntime
+          { runtimeContext = Just (Aeson.String "ctx")
+          , runtimeStreamWriter = \v -> modifyIORef written (v :)
+          , runtimeExecutionInfo = Just sampleInfo
+          }
+        config = configWithRuntime runtime defaultRunConfig
+        -- a node body: reads the runtime from its configuration and writes it into the state
+        node cfg = do
+          let rt = runtimeFromConfig cfg
+          runtimeStreamWriter rt (Aeson.String "chunk")
+          pure (runtimeContext rt, isNothing (runtimeStore rt), executionTaskId <$> runtimeExecutionInfo rt)
+    state <- node config
+    state `shouldBe` (Just (Aeson.String "ctx"), True, Just "t")
+    readIORef written `shouldReturn` [Aeson.String "chunk"]
+    -- the right-hand runtime survives a configuration merge
+    isJust (configRuntime (mergeConfigs [defaultRunConfig, config])) `shouldBe` True
   it "builds a runtime from a configuration" $ do
     isNothing (runtimeStore (runtimeFromConfig defaultRunConfig)) `shouldBe` True
     runtimeContext (runtimeFromConfig defaultRunConfig { configRuntime = Just base }) `shouldBe` Just (Aeson.Bool True)
