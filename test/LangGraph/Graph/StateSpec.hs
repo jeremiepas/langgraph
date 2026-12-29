@@ -132,5 +132,24 @@ spec = describe "LangGraph.Graph.State" $ do
       `shouldBe` [("__start__", "pick")]
     e <- failure (setEntryPoint "ghost" withAgent)
     e `shouldBe` UnknownNode "ghost"
+  it "a graph without an entry point is refused" $ do
+    let g = ok (setFinishPoint "agent" withAgent)
+    e <- failure (validateGraph [] g)
+    e `shouldBe` MissingEntryPoint
+    show e `shouldBe` "Graph must have an entry point: add an edge from `__start__`."
+    validateGraph [] (ok (setEntryPoint "agent" g)) `shouldBe` Right ()
+  it "a conditional edge from start is an entry point" $ do
+    let b = BranchSpec "pick" (\_ -> pure ["agent"]) Nothing
+    validateGraph [] (ok (setConditionalEntryPoint b withAgent)) `shouldBe` Right ()
+  it "validation names an unknown interrupt, branch target and bodyless node" $ do
+    let g = ok (setEntryPoint "agent" withAgent)
+    validateGraph ["ghost"] g `shouldBe` Left (UnknownInterruptNode "ghost")
+    show (UnknownInterruptNode "ghost") `shouldBe` "Interrupt node `ghost` not found."
+    validateGraph ["agent"] g `shouldBe` Right ()
+    let b = BranchSpec "pick" (\_ -> pure ["yes"]) (Just (PathMap [("yes", "ghost")]))
+    validateGraph [] (ok (addConditionalEdges "agent" b g))
+      `shouldBe` Left (UnknownBranchTarget "agent" "pick" "ghost")
+    validateGraph [] (ok (addDeferredNode "later" deferredNode g))
+      `shouldBe` Left (NodeWithoutBody "later")
   where
     ok' =either (error . show) id

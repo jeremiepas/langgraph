@@ -85,6 +85,8 @@ module LangGraph.Graph.State
   -- ^ Add a conditional edge from @__start__@.
   , setFinishPoint
   -- ^ Add an edge from a node to @__end__@.
+  , validateGraph
+  -- ^ Validate a builder and the interrupt node names before compile.
   ) where
 
 import Data.Aeson (Value)
@@ -175,6 +177,10 @@ data StateGraphError
     UnknownBranchTarget Text Text Text
   | -- | A sequence was given no node.
     EmptySequence
+  | -- | No edge, join or branch leaves @__start__@.
+    MissingEntryPoint
+  | -- | An interrupt names a node that does not exist.
+    UnknownInterruptNode Text
   deriving stock (Eq)
 
 -- | Show the message of a builder error, naming the node and the reason.
@@ -192,6 +198,8 @@ instance Show StateGraphError where
     "Branch with name `" ++ Text.unpack b ++ "` already exists for node `" ++ Text.unpack s ++ "`."
   show (UnknownRouteKey k) = "Route key `" ++ Text.unpack k ++ "` is not in the path map."
   show EmptySequence = "Sequence requires at least one node."
+  show MissingEntryPoint = "Graph must have an entry point: add an edge from `__start__`."
+  show (UnknownInterruptNode n) = "Interrupt node `" ++ Text.unpack n ++ "` not found."
   show (UnknownBranchTarget s b t) =
     "At '" ++ Text.unpack s ++ "' node, branch `" ++ Text.unpack b ++ "` maps to unknown target `"
       ++ Text.unpack t
@@ -394,3 +402,26 @@ checkNodeBodies :: StateGraph s u c -> Either StateGraphError ()
 checkNodeBodies g = mapM_ check (sgNodes g)
   where
     check (n, x) = maybe (Left (NodeWithoutBody n)) (const (Right ())) (nodeBody x)
+
+-- | Validate a builder before compile, given the nodes named by the
+--   interrupt lists. It refuses, in this order: an edge, join or branch whose
+--   source or target is unknown (naming it), a graph with no edge, join or
+--   branch leaving @__start__@, a path map naming an unknown target, an
+--   interrupt on an unknown node (naming it) and a node without a body.
+validateGraph :: [Text] -> StateGraph s u c -> Either StateGraphError ()
+validateGraph interrupts g = do
+  mapM_ (\(s, t) -> endpoints [s] t) (sgEdges g)
+  mapM_ (uncurry endpoints) (sgJoins g)
+  mapM_ (\(s, _) -> endpoints [s] endNode) (sgBranches g)
+  if startNode `elem` sources then Right () else Left MissingEntryPoint
+  checkBranchTargets g
+  mapM_ (\n -> if isJust (lookup n (sgNodes g)) then Right () else Left (UnknownInterruptNode n)) interrupts
+  checkNodeBodies g
+  where
+    sources = map fst (sgEdges g) ++ concatMap fst (sgJoins g) ++ map fst (sgBranches g)
+    endpoints ss t = do
+      mapM_ (\n -> known n startNode) ss
+      known t endNode
+    known n special
+      | n == special || isJust (lookup n (sgNodes g)) = Right ()
+      | otherwise = Left (UnknownNode n)
