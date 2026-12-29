@@ -124,6 +124,7 @@ import LangGraph.Graph.SchemaSpec qualified as GraphSchemaSpec
 import LangGraph.Graph.StateSpec qualified as GraphStateSpec
 import LangGraph.Interrupt.InterruptSpec qualified as InterruptSpec
 import LangGraph.LicenseSpec qualified as LicenseSpec
+import LangGraph.Prebuilt.AgentSpec qualified as PrebuiltAgentSpec
 import LangGraph.Prebuilt.InterruptSpec qualified as PrebuiltInterruptSpec
 import LangGraph.Prebuilt.ToolSpec qualified as PrebuiltToolSpec
 import LangGraph.Prebuilt.ModelSpec qualified as PrebuiltModelSpec
@@ -287,6 +288,7 @@ main = hspec $ do
   GraphStateSpec.spec
   InterruptSpec.spec
   LicenseSpec.spec
+  PrebuiltAgentSpec.spec
   PrebuiltInterruptSpec.spec
   PrebuiltToolSpec.spec
   PrebuiltModelSpec.spec
