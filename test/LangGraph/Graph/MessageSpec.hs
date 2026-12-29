@@ -22,7 +22,14 @@ import LangGraph.Graph.Message
   , messageToolCallId
   , messageToolCalls
   , messageToChunk
+  , MessagesState (..)
+  , MessagesUpdate (..)
+  , messagesState
   )
+import LangChain.Core.Messages.AI qualified as AIModule
+import LangGraph.Channels.Declare (assembleState, stepChannels)
+import LangGraph.Graph.Schema (schemaInitial, schemaStateSpec)
+import LangGraph.Types qualified as GraphTypes
 import Test.Hspec (Spec, describe, it, shouldBe)
 
 -- | The tests of the re-exported message, role, tool call and status types.
@@ -85,6 +92,38 @@ spec = describe "LangGraph.Graph.Message" $ do
     it "splits a human message into a human chunk" $ do
       messageToChunk humanMessage
         `shouldBe` Just (Types.HumanChunk (HumanModule.HumanMessageChunk humanMessageHuman))
+
+  describe "messagesState" $ do
+    it "a fresh messages state is empty" $ do
+      schemaInitial messagesState `shouldBe` MessagesState []
+      assembleState (schemaStateSpec messagesState) `shouldBe` MessagesState []
+
+    it "a node appends to the message history" $ do
+      let hello =
+            MessageAI
+              ( AIModule.newAIMessage
+                  (Base.BaseMessage (Base.TextContent "Hello") Map.empty Map.empty Nothing Nothing)
+                  []
+                  []
+                  Nothing
+              )
+          update = MessagesUpdate (Just [GraphTypes.ChannelUpdateValue [hello]])
+      case stepChannels (schemaStateSpec messagesState) update of
+        Left err -> fail (show err)
+        Right (next, _) -> do
+          let MessagesState final = assembleState next
+          map messageText final `shouldBe` ["Hello"]
+          map messageRole final `shouldBe` [Assistant]
+
+    it "a second write appends after the first" $ do
+      let write m = MessagesUpdate (Just [GraphTypes.ChannelUpdateValue [m]])
+          one = humanMessage
+          two = toolMessage
+      case stepChannels (schemaStateSpec messagesState) (write one) of
+        Left err -> fail (show err)
+        Right (s1, _) -> case stepChannels s1 (write two) of
+          Left err -> fail (show err)
+          Right (s2, _) -> assembleState s2 `shouldBe` MessagesState [one, two]
 
   describe "re-export coverage" $ do
     it "exports the same message, role, tool call and status types as the union" $ do

@@ -2,7 +2,8 @@
 -- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The message roles, statuses and the add-messages reducer.
+{-# OPTIONS_GHC -Wno-orphans #-}
+-- | The message roles, statuses, the add-messages reducer and the messages state.
 --
 -- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
 --
@@ -56,12 +57,41 @@ module LangGraph.Graph.Message
   -- ^ The shape of one update a caller writes to a message list.
   , addMessages
   -- ^ The add-messages reducer over a message list.
+  , MessagesState (..)
+  -- ^ The messages state: one field holding the message list.
+  , MessagesUpdate (..)
+  -- ^ A partial update of the messages state.
+  , messagesState
+  -- ^ The graph schema of the messages state.
   ) where
 
+import qualified Data.Aeson as Aeson
+import qualified Data.ByteString.Lazy as ByteStringLazy
 import Data.List (findIndex)
 import qualified Data.Set as Set
 import Data.Text (Text)
+import LangChain.Core.Messages (messageFromValue, messageToValue)
 import LangChain.Core.Messages.Base (MessageError (..))
+import LangChain.Core.Messages.Modifier (RemoveMessage (..))
+import LangGraph.Channels.BinaryOperatorAggregate
+  ( BinaryOperatorAggregate
+  , newBinaryOperatorAggregate
+  )
+import LangGraph.Channels.Declare (mkField, mkStateSpec)
+import LangGraph.Checkpoint.Serde.Base
+  ( SerdeType (..)
+  , TypeTag (..)
+  , defaultSerdeConfig
+  , loadsTyped
+  )
+import LangGraph.Checkpoint.Serde.JsonPlus ()
+import LangGraph.Graph.Schema
+  ( ChannelKind (..)
+  , FieldInfo (..)
+  , GraphSchema
+  , mkGraphSchema
+  )
+import qualified LangGraph.Types as Types
 import LangChain.Core.Messages.Types
   ( Message (..)
   , MessageChunk (..)
@@ -139,3 +169,60 @@ addMessages previous updates = go previous Set.empty updates
                     after = drop (index + 1) current
                  in go (before ++ (message : after)) removed rest
               Nothing -> go (current ++ [message]) removed rest
+
+-- | A message serializes as its JSON encoding under the @LangChain.Message@ tag.
+instance SerdeType Message where
+  serdeTag _ = TypeTag "LangChain.Message"
+  serdeEncode = ByteStringLazy.toStrict . Aeson.encode . messageToValue
+  serdeDecode bytes = case Aeson.decodeStrict bytes >>= messageFromValue of
+    Just message -> Right message
+    Nothing -> Left "invalid message payload"
+
+-- | The messages state: its only field is the message history.
+newtype MessagesState = MessagesState
+  { -- | The message history, merged with the add-messages reducer.
+    messagesStateMessages :: [Message]
+  }
+  deriving stock (Eq, Show)
+
+-- | A partial update of the messages state.
+newtype MessagesUpdate = MessagesUpdate
+  { -- | The writes to the message field, absent when the update leaves it alone.
+    messagesUpdateMessages :: Maybe [Types.ChannelUpdate [Message]]
+  }
+
+-- | Read the messages of a write as add-messages updates. A remove message
+--   whose identifier is @__remove_all__@ is the removal-all marker; any other
+--   remove message is a removal marker.
+messagesToUpdates :: [Message] -> [MessageUpdate]
+messagesToUpdates = map toUpdate
+  where
+    toUpdate (MessageRemove (RemoveMessage identifier))
+      | identifier == "__remove_all__" = MessageUpdateRemoveAll
+      | otherwise = MessageUpdateRemove identifier
+    toUpdate message = MessageUpdateMessage message
+
+-- | The binary operator of the message channel: add-messages. A write the
+--   reducer refuses, such as the removal of an absent identifier, leaves the
+--   previous list unchanged because a binary operator cannot fail.
+mergeMessages :: [Message] -> [Message] -> [Message]
+mergeMessages previous new =
+  either (const previous) id (addMessages previous (messagesToUpdates new))
+
+-- | The graph schema of the messages state: one @messages@ field held by a
+--   binary-operator aggregate channel using 'addMessages', starting empty.
+messagesState :: GraphSchema MessagesState MessagesUpdate ()
+messagesState =
+  mkGraphSchema
+    ( mkStateSpec
+        (MessagesState [])
+        [ mkField
+            "messages"
+            (newBinaryOperatorAggregate mergeMessages (Just []) :: BinaryOperatorAggregate [Message])
+            (\_ messages -> MessagesState messages)
+            []
+            messagesUpdateMessages
+            (loadsTyped defaultSerdeConfig)
+        ]
+    )
+    [FieldInfo "messages" BinaryOperatorKind Nothing]
