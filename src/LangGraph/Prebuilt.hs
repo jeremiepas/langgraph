@@ -5,7 +5,33 @@
 -- | The prebuilt graph constructors.
 --
 -- The umbrella of the chat model and tool ports, the tool node, the
--- validation node, the agent builder and the human-review records.
---
--- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
-module LangGraph.Prebuilt () where
+-- validation node, the agent builder and the human-review records. It
+-- re-exports the public modules of the prebuilt package, so a caller needs
+-- one import.
+module LangGraph.Prebuilt
+  ( module LangGraph.Prebuilt.Agent
+  , module LangGraph.Prebuilt.Interrupt
+  , ChatModel (..)
+  , AgentState (AgentState, agentMessages)
+  , AgentStateWithResponse (..)
+  , Prompt (..)
+  , mkChatModel
+  , scriptedModel
+  , module LangGraph.Prebuilt.Tool
+  , module LangGraph.Prebuilt.ToolNode
+  , module LangGraph.Prebuilt.Validation
+  ) where
+
+import LangGraph.Prebuilt.Agent
+import LangGraph.Prebuilt.Interrupt
+import LangGraph.Prebuilt.Model
+  ( AgentState (AgentState, agentMessages)
+  , AgentStateWithResponse (..)
+  , ChatModel (..)
+  , Prompt (..)
+  , mkChatModel
+  , scriptedModel
+  )
+import LangGraph.Prebuilt.Tool
+import LangGraph.Prebuilt.ToolNode
+import LangGraph.Prebuilt.Validation
