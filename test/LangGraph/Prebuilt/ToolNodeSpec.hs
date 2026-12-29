@@ -111,6 +111,44 @@ spec = describe "LangGraph.Prebuilt.ToolNode" $ do
     messageText m `shouldSatisfy` Text.isInfixOf "bad arg"
     r <- try (runToolNode (mkToolNode [boom]) defaultRuntime (InputMessages [assistant [("a", "tool1")]]))
     r `shouldBe` Left (ToolFailureException "tool1" (ToolRaised "ValueError" "boom"))
+  it "catching everything returns error messages" $ do
+    let failing f = (fooTool "tool1") {toolCall = \_ _ -> pure (Left f)}
+        run policy f ids =
+          runToolNode
+            (mkToolNode [failing f]) {toolNodeErrors = policy}
+            defaultRuntime
+            (InputMessages [assistant [(i, "tool1") | i <- ids]])
+        failures = [ToolRaised "ValueError" "boom", ToolRaised "ToolException" "bang", ToolInvalidArguments "bad arg"]
+    outs <- mapM (\(i, f) -> run ToolErrorsAll f [i] >>= single . toMessages) (zip ["c1", "c2", "c3"] failures)
+    map messageToolCallId outs `shouldBe` [Just "c1", Just "c2", Just "c3"]
+    map messageStatus outs `shouldBe` replicate 3 (Just MessageStatusError)
+    messageText (outs !! 0) `shouldBe` "Error: ValueError(boom)\n Please fix your mistakes."
+    messageText (outs !! 1) `shouldSatisfy` Text.isInfixOf "ToolException(bang)"
+    messageText (outs !! 2) `shouldSatisfy` Text.isInfixOf "bad arg"
+    messageText (outs !! 2) `shouldSatisfy` Text.isInfixOf "tool1"
+  it "applies the fixed text, listed types, handler and none policies" $ do
+    let failing f = (fooTool "tool1") {toolCall = \_ _ -> pure (Left f)}
+        run policy f =
+          runToolNode
+            (mkToolNode [failing f]) {toolNodeErrors = policy}
+            defaultRuntime
+            (InputMessages [assistant [("k", "tool1")]])
+        raised = ToolRaised "ValueError" "boom"
+    t <- run (ToolErrorsText "fixed") raised >>= single . toMessages
+    messageText t `shouldBe` "fixed"
+    messageToolCallId t `shouldBe` Just "k"
+    messageStatus t `shouldBe` Just MessageStatusError
+    ty <- run (ToolErrorsTypes ["ValueError"]) raised >>= single . toMessages
+    messageText ty `shouldSatisfy` Text.isInfixOf "boom"
+    other <- try (run (ToolErrorsTypes ["KeyError"]) raised)
+    other `shouldBe` Left (ToolFailureException "tool1" raised)
+    h <- run (ToolErrorsHandler (\f -> "handled " <> Text.pack (show f))) raised >>= single . toMessages
+    messageText h `shouldSatisfy` Text.isPrefixOf "handled "
+    messageStatus h `shouldBe` Just MessageStatusError
+    none <- try (run ToolErrorsNone raised)
+    none `shouldBe` Left (ToolFailureException "tool1" raised)
+    noneArgs <- try (run ToolErrorsNone (ToolInvalidArguments "x"))
+    noneArgs `shouldBe` Left (ToolFailureException "tool1" (ToolInvalidArguments "x"))
   it "renders a structured result as JSON text" $ do
     let t = (fooTool "tool1") {toolCall = \_ _ -> pure (Right (ToolJson (object ["a" .= (1 :: Int)])))}
     out <- runToolNode (mkToolNode [t]) defaultRuntime (InputMessages [assistant [("a", "tool1")]])

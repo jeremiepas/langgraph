@@ -16,11 +16,15 @@
 --
 -- This module holds the execution core: the four input shapes, parallel
 -- execution, matching by name, the tool message shape, commands and the
--- output shape. The error policies, the argument injection and the routing
+-- output shape, and the error policies. The argument injection and the routing
 -- condition are added by later steps.
 module LangGraph.Prebuilt.ToolNode
   ( ToolNode (..)
   , mkToolNode
+  , ToolErrors (..)
+  , defaultToolErrors
+  , failureText
+  , unknownToolText
   , defaultMessagesKey
   , ToolNodeInput (..)
   , InputShape (..)
@@ -76,15 +80,69 @@ data ToolNode = ToolNode
     toolNodeTools :: [Tool]
   , -- | The key of the messages in a mapping input and output.
     toolNodeMessagesKey :: Text
+  , -- | What happens when a tool fails.
+    toolNodeErrors :: ToolErrors
   }
+
+-- | The error policy of a tool node.
+data ToolErrors
+  = -- | Catch every failure and answer with the default message.
+    ToolErrorsAll
+  | -- | Catch every failure and answer with this fixed text.
+    ToolErrorsText Text
+  | -- | Catch only the listed failure kinds and answer with the default
+    --   message. A raised failure has the kind it carries; invalid arguments
+    --   have the kind @ToolInvocationError@.
+    ToolErrorsTypes [Text]
+  | -- | Catch every failure and turn it into text with this function.
+    ToolErrorsHandler (ToolFailure -> Text)
+  | -- | Catch nothing: every failure propagates.
+    ToolErrorsNone
+
+-- | The default error policy: invalid arguments are reported as an error tool
+-- message and a raising tool propagates.
+defaultToolErrors :: ToolErrors
+defaultToolErrors = ToolErrorsTypes [invocationErrorKind]
+
+-- | The failure kind of arguments that do not fit the tool.
+invocationErrorKind :: Text
+invocationErrorKind = "ToolInvocationError"
+
+-- | The default message of a failure of a tool of this name called with
+-- these arguments.
+defaultFailureText :: Text -> Value -> ToolFailure -> Text
+defaultFailureText name args failure = case failure of
+  ToolInvalidArguments err -> invalidArgumentsText name args err
+  ToolRaised kind message -> "Error: " <> kind <> "(" <> message <> ")\n Please fix your mistakes."
+
+-- | The text answering a failure under a policy, or 'Nothing' when the policy
+-- lets the failure propagate.
+failureText :: ToolErrors -> Text -> Value -> ToolFailure -> Maybe Text
+failureText policy name args failure = case policy of
+  ToolErrorsAll -> Just (defaultFailureText name args failure)
+  ToolErrorsText text -> Just text
+  ToolErrorsTypes kinds
+    | failureKind failure `elem` kinds -> Just (defaultFailureText name args failure)
+    | otherwise -> Nothing
+  ToolErrorsHandler handler -> Just (handler failure)
+  ToolErrorsNone -> Nothing
+  where
+    failureKind (ToolInvalidArguments _) = invocationErrorKind
+    failureKind (ToolRaised kind _) = kind
 
 -- | The default messages key, @messages@.
 defaultMessagesKey :: Text
 defaultMessagesKey = "messages"
 
--- | Build a tool node over a list of tools with the default messages key.
+-- | Build a tool node over a list of tools with the default messages key and
+-- the default error policy.
 mkToolNode :: [Tool] -> ToolNode
-mkToolNode tools = ToolNode {toolNodeTools = tools, toolNodeMessagesKey = defaultMessagesKey}
+mkToolNode tools =
+  ToolNode
+    { toolNodeTools = tools
+    , toolNodeMessagesKey = defaultMessagesKey
+    , toolNodeErrors = defaultToolErrors
+    }
 
 -- | The four input shapes of a tool node.
 data ToolNodeInput
@@ -227,9 +285,9 @@ runCall node runtime state call = case find ((== toolCallName call) . toolName) 
             }
     outcome <- toolCall tool context (toolCallArgs call)
     case outcome of
-      Left (ToolInvalidArguments err) ->
-        pure [errorMessage callId (toolName tool) (invalidArgumentsText (toolName tool) (toolCallArgs call) err)]
-      Left failure -> throwIO (ToolFailureException (toolName tool) failure)
+      Left failure -> case failureText (toolNodeErrors node) (toolName tool) (toolCallArgs call) failure of
+        Just text -> pure [errorMessage callId (toolName tool) text]
+        Nothing -> throwIO (ToolFailureException (toolName tool) failure)
       Right result -> case result of
         ToolText text -> pure [successMessage callId (toolName tool) text]
         ToolJson (String text) -> pure [successMessage callId (toolName tool) text]
@@ -240,7 +298,8 @@ runCall node runtime state call = case find ((== toolCallName call) . toolName) 
     key = toolNodeMessagesKey node
     callId = fromMaybe "" (toolCallId call)
 
--- | The content of the unknown tool message.
+-- | The content of the unknown tool message: the requested name, then the
+-- available names in registration order.
 unknownToolText :: Text -> [Text] -> Text
 unknownToolText name available =
   "Error: " <> name <> " is not a valid tool, try one of [" <> Text.intercalate ", " available <> "]."
