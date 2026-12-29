@@ -112,5 +112,25 @@ spec = describe "LangGraph.Graph.State" $ do
     checkBranchTargets g `shouldBe` Left (UnknownBranchTarget "router" "pick" "ghost")
     let okB = b {branchPathMap = Just (PathMap [("yes", "__end__")])}
     checkBranchTargets (ok (addConditionalEdges "router" okB g0)) `shouldBe` Right ()
+  it "a sequence links its nodes in order" $ do
+    let g = ok (addSequence [(n, stateNode body) | n <- ["a", "b", "c"]] (newStateGraph schema))
+    map fst (graphNodes g) `shouldBe` ["a", "b", "c"]
+    graphEdges g `shouldBe` [("a", "b"), ("b", "c")]
+  it "an empty or repeated sequence is refused" $ do
+    e1 <- failure (addSequence [] withAgent)
+    e1 `shouldBe` EmptySequence
+    show e1 `shouldBe` "Sequence requires at least one node."
+    e2 <- failure (addSequence [("x", stateNode body), ("x", stateNode body)] withAgent)
+    e2 `shouldBe` DuplicateNode "x"
+    e3 <- failure (addSequence [("agent", stateNode body)] withAgent)
+    e3 `shouldBe` DuplicateNode "agent"
+  it "entry, conditional entry and finish points record their edges" $ do
+    let b = BranchSpec "pick" (\_ -> pure ["agent"]) Nothing
+        g = ok (setFinishPoint "agent" (ok (setEntryPoint "agent" withAgent)))
+    graphEdges g `shouldBe` [("__start__", "agent"), ("agent", "__end__")]
+    map (\(s, x) -> (s, branchName x)) (graphBranches (ok (setConditionalEntryPoint b withAgent)))
+      `shouldBe` [("__start__", "pick")]
+    e <- failure (setEntryPoint "ghost" withAgent)
+    e `shouldBe` UnknownNode "ghost"
   where
-    ok' = either (error . show) id
+    ok' =either (error . show) id

@@ -77,6 +77,14 @@ module LangGraph.Graph.State
   -- ^ Read the branches as (source, branch) pairs in insertion order.
   , checkBranchTargets
   -- ^ Refuse a branch whose path map names an unknown target.
+  , addSequence
+  -- ^ Add nodes in order and an edge from each node to the next.
+  , setEntryPoint
+  -- ^ Add an edge from @__start__@ to a node.
+  , setConditionalEntryPoint
+  -- ^ Add a conditional edge from @__start__@.
+  , setFinishPoint
+  -- ^ Add an edge from a node to @__end__@.
   ) where
 
 import Data.Aeson (Value)
@@ -165,6 +173,8 @@ data StateGraphError
     UnknownRouteKey Text
   | -- | A path map names an unknown target (source, branch, target).
     UnknownBranchTarget Text Text Text
+  | -- | A sequence was given no node.
+    EmptySequence
   deriving stock (Eq)
 
 -- | Show the message of a builder error, naming the node and the reason.
@@ -181,6 +191,7 @@ instance Show StateGraphError where
   show (DuplicateBranch b s) =
     "Branch with name `" ++ Text.unpack b ++ "` already exists for node `" ++ Text.unpack s ++ "`."
   show (UnknownRouteKey k) = "Route key `" ++ Text.unpack k ++ "` is not in the path map."
+  show EmptySequence = "Sequence requires at least one node."
   show (UnknownBranchTarget s b t) =
     "At '" ++ Text.unpack s ++ "' node, branch `" ++ Text.unpack b ++ "` maps to unknown target `"
       ++ Text.unpack t
@@ -331,6 +342,30 @@ addConditionalEdges source b g = do
     then Left (DuplicateBranch (branchName b) source)
     else Right ()
   pure g {sgBranches = sgBranches g ++ [(source, b)]}
+
+-- | Add a sequence of nodes in order, with an edge from each node to the next
+--   and no edge from @__start__@. An empty sequence is refused, and a name that
+--   repeats or is already registered is refused naming the node. The builder
+--   is unchanged when the call fails.
+addSequence :: [(Text, StateNode s)] -> StateGraph s u c -> Either StateGraphError (StateGraph s u c)
+addSequence [] _ = Left EmptySequence
+addSequence nodes g = do
+  g' <- foldl (\acc (n, x) -> acc >>= addNode n x) (Right g) nodes
+  let names = map fst nodes
+  foldl (\acc (a, b) -> acc >>= addEdge a b) (Right g') (zip names (drop 1 names))
+
+-- | Set the entry point: the same as an edge from @__start__@ to the node.
+setEntryPoint :: Text -> StateGraph s u c -> Either StateGraphError (StateGraph s u c)
+setEntryPoint = addEdge startNode
+
+-- | Set a conditional entry point: the same as a conditional edge from
+--   @__start__@.
+setConditionalEntryPoint :: BranchSpec s -> StateGraph s u c -> Either StateGraphError (StateGraph s u c)
+setConditionalEntryPoint = addConditionalEdges startNode
+
+-- | Set a finish point: the same as an edge from the node to @__end__@.
+setFinishPoint :: Text -> StateGraph s u c -> Either StateGraphError (StateGraph s u c)
+setFinishPoint node = addEdge node endNode
 
 -- | Read the branches as (source, branch) pairs in insertion order.
 graphBranches :: StateGraph s u c -> [(Text, BranchSpec s)]
