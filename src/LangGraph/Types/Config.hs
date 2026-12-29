@@ -67,7 +67,7 @@ data ConfigPatch
 
 -- | The default run configuration: empty tags, metadata and configurable, the
 -- default recursion limit, no run name, run identifier, maximum concurrency or
--- store, async durability and a stream writer that ignores its argument.
+-- store or runtime, async durability and a stream writer that ignores its argument.
 defaultRunConfig :: RunConfig
 defaultRunConfig = RunConfig
   { configTags = []
@@ -80,6 +80,7 @@ defaultRunConfig = RunConfig
   , configDurability = Just DurabilityAsync
   , configStore = Nothing
   , configStreamWriter = \_ -> return ()
+  , configRuntime = Nothing
   }
 
 -- | Merge several run configurations from left to right.
@@ -160,6 +161,7 @@ mergeConfig left right =
     , configDurability = mergeOption (configDurability left) (configDurability right)
     , configStore = mergeOption (configStore left) (configStore right)
     , configStreamWriter = configStreamWriter right
+    , configRuntime = mergeOption (configRuntime left) (configRuntime right)
     }
 
 -- | Merge two tag lists: the tags of the later run are appended after the

@@ -12,4 +12,10 @@
 -- absent one; overriding replaces the named fields exactly.
 --
 -- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
-module LangGraph.Runtime () where
+module LangGraph.Runtime
+  ( Runtime (..)
+  , ExecutionInfo (..)
+  , RunControl (..)
+  ) where
+
+import LangGraph.Types (ExecutionInfo (..), RunControl (..), Runtime (..))
