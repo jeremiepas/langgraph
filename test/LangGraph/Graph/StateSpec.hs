@@ -1,11 +1,48 @@
 module LangGraph.Graph.StateSpec (spec) where
 
 import Data.Aeson (Value (Null))
-import LangGraph.Channels.Declare (mkStateSpec)
+import Data.Text (Text)
+import qualified Data.Text as Text
+import LangGraph.Channels.Declare (StateSpec, assembleState, mkField, mkStateSpec)
+import LangGraph.Channels.LastValue (LastValue, newLastValue)
+import LangGraph.Channels.Topic (Topic, newTopic)
+import LangGraph.Checkpoint.Serde.Base (defaultSerdeConfig, loadsTyped)
+import LangGraph.Checkpoint.Serde.JsonPlus ()
 import LangGraph.Graph.Schema (GraphSchema, mkGraphSchema)
 import LangGraph.Graph.State
-import LangGraph.Types (mkTimeoutPolicy)
+import qualified LangGraph.Types as Types
+import LangGraph.Types (Command (..), Goto (..), mkTimeoutPolicy)
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe)
+
+-- | A typed state: a counter and a topic of tags.
+data St = St {stCount :: Int, stTags :: [Text]}
+  deriving (Eq, Show)
+
+-- | A typed partial update.
+data Up = Up {upCount :: Maybe [Types.ChannelUpdate Int], upTags :: Maybe [[Text]]}
+
+-- | The empty update.
+noUp :: Up
+noUp = Up Nothing Nothing
+
+-- | The channels of the typed state.
+stSpec :: StateSpec St Up
+stSpec =
+  mkStateSpec
+    (St 0 [])
+    [ mkField "count" (newLastValue "count" :: LastValue Int) (\s v -> s {stCount = v}) 0 upCount
+        (loadsTyped defaultSerdeConfig)
+    , mkField "tags" (newTopic :: Topic Text) (\s v -> s {stTags = v}) [] upTags
+        (loadsTyped defaultSerdeConfig)
+    ]
+
+-- | The schema of the typed state.
+stSchema :: GraphSchema St Up ()
+stSchema = mkGraphSchema stSpec []
+
+-- | Run a wired body, failing the test on an error.
+runWiredOk :: WiredBody St Up -> StateSpec St Up -> IO (StateSpec St Up, [Command])
+runWiredOk w sp = w sp >>= either (\e -> expectationFailure (show e) >> fail "wired") pure
 
 -- | A schema with no field.
 schema :: GraphSchema () () ()
@@ -185,5 +222,31 @@ spec = describe "LangGraph.Graph.State" $ do
       Right cg ->
         [(n, nodeTimeout (cnNode x)) | (n, x) <- cgNodes cg]
           `shouldBe` [("own", Just own), ("plain", Just dflt)]
+  it "a two-node typed graph increments a counter then appends to a topic" $ do
+    let inc = wireBody stSchema $ \st ->
+          pure (NodeUpdate noUp {upCount = Just [Types.ChannelUpdateValue (stCount st + 1)]})
+        app = wireBody stSchema $ \st ->
+          pure (NodeUpdate noUp {upTags = Just [["seen " <> Text.pack (show (stCount st))]]})
+    (s1, c1) <- runWiredOk inc stSpec
+    (s2, c2) <- runWiredOk app s1
+    assembleState s2 `shouldBe` St 1 ["seen 1"]
+    (c1, c2) `shouldBe` ([], [])
+  it "a node command and nested results pass through adaptNodeResult" $ do
+    let cmd = Command Nothing Nothing Nothing (GotoNodes ["b"])
+        r = NodeResults [NodeUpdate noUp, NodeCommand cmd, NodeResults [NodeCommand cmd]]
+    fmap (\(us, cs) -> (length us, cs)) (adaptNodeResult stSchema r) `shouldBe` Right (1, [cmd, cmd])
+    (s, cs) <- runWiredOk (wireBody stSchema (\_ -> pure r)) stSpec
+    assembleState s `shouldBe` St 0 []
+    cs `shouldBe` [cmd, cmd]
+  it "a JSON node body returning null writes nothing and a missing body has no wiring" $ do
+    let node = stateNode (\_ -> pure Null) :: StateNode St
+    case wireStateNode stSchema node of
+      Nothing -> expectationFailure "expected a wiring"
+      Just w -> do
+        (s, cs) <- runWiredOk w stSpec
+        (assembleState s, cs) `shouldBe` (St 0 [], [])
+    case wireStateNode stSchema (deferredNode :: StateNode St) of
+      Nothing -> pure ()
+      Just _ -> expectationFailure "expected no wiring"
   where
     ok' =either (error . show) id

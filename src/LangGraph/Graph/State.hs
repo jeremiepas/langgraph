@@ -105,14 +105,35 @@ module LangGraph.Graph.State
   -- ^ The name of the start channel.
   , compileGraph
   -- ^ Validate and compile a builder.
+  , NodeResult (..)
+  -- ^ What a typed node body returns: an update, a command or a list of results.
+  , WiredBody
+  -- ^ A node body wired to the channels: it reads them and returns the new ones.
+  , adaptNodeResult
+  -- ^ Flatten a node result into partial updates and commands.
+  , wireBody
+  -- ^ Wire a typed body to the channels of a state spec.
+  , wireEncodedBody
+  -- ^ Wire a body that reads the state encoded as JSON.
+  , wireStateNode
+  -- ^ Wire the JSON body of a registered node.
   ) where
 
-import Data.Aeson (Value)
+import Data.Aeson (Value (Null))
 import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as Text
-import LangGraph.Graph.Schema (GraphSchema, FieldInfo (..), schemaChannels)
-import LangGraph.Types (CachePolicy, RetryPolicy, TimeoutPolicy)
+import LangGraph.Channels.Declare (StateSpec, assembleState, stepChannels)
+import LangGraph.Errors (LangGraphError)
+import qualified LangGraph.Errors as Errors
+import LangGraph.Graph.Schema
+  ( FieldInfo (..)
+  , GraphSchema
+  , schemaChannels
+  , schemaDecodeUpdate
+  , schemaEncodeState
+  )
+import LangGraph.Types (CachePolicy, Command (..), GraphError, RetryPolicy, TimeoutPolicy)
 
 -- | The body of a node: it reads the state and returns a partial update as JSON.
 type NodeBody s = s -> IO Value
@@ -549,3 +570,66 @@ compileGraph interrupts g = do
     targets b = case branchPathMap b of
       Nothing -> Nothing
       Just (PathMap m) -> Just [branchToChannel t | (_, t) <- m, t /= endNode]
+
+-- | What a typed node body returns: a partial update, a command (whose update
+--   is a JSON partial update) or a list of results applied in order.
+data NodeResult u
+  = -- | A partial update record.
+    NodeUpdate u
+  | -- | A command: its update is applied and its goto and resume are kept.
+    NodeCommand Command
+  | -- | Several results, applied in order.
+    NodeResults [NodeResult u]
+
+-- | A node body wired to the channels: it reads the channels of a state spec,
+--   runs, and returns the state spec with the node's writes applied and the
+--   commands to route, with their update already applied.
+type WiredBody s u = StateSpec s u -> IO (Either LangGraphError (StateSpec s u, [Command]))
+
+-- | Flatten a node result into the partial updates to write, in order, and
+--   the commands, whose update is decoded with the schema and removed from the
+--   command that is returned.
+adaptNodeResult :: GraphSchema s u c -> NodeResult u -> Either GraphError ([u], [Command])
+adaptNodeResult _ (NodeUpdate u) = Right ([u], [])
+adaptNodeResult schema (NodeCommand cmd) = case commandUpdate cmd of
+  Nothing -> Right ([], [cmd])
+  Just v -> do
+    u <- schemaDecodeUpdate schema v
+    Right ([u], [cmd {commandUpdate = Nothing}])
+adaptNodeResult schema (NodeResults rs) = do
+  parts <- mapM (adaptNodeResult schema) rs
+  Right (concatMap fst parts, concatMap snd parts)
+
+-- | Run a body on the state assembled from the channels, then write its result
+--   to the channels with 'stepChannels'.
+runWired :: GraphSchema s u c -> (s -> IO (NodeResult u)) -> WiredBody s u
+runWired schema body spec = do
+  result <- body (assembleState spec)
+  pure $ case adaptNodeResult schema result of
+    Left e -> Left (Errors.GraphError e)
+    Right (updates, cmds) -> do
+      spec' <- foldl (\acc u -> acc >>= fmap fst . flip stepChannels u) (Right spec) updates
+      Right (spec', cmds)
+
+-- | Wire a typed body: it receives the state assembled from the channels and
+--   its update is written with 'stepChannels'.
+wireBody :: GraphSchema s u c -> (s -> IO (NodeResult u)) -> WiredBody s u
+wireBody = runWired
+
+-- | Wire a body that reads the state encoded as JSON with the schema's state
+--   codec.
+wireEncodedBody :: GraphSchema s u c -> (Value -> IO (NodeResult u)) -> WiredBody s u
+wireEncodedBody schema body = runWired schema (body . schemaEncodeState schema)
+
+-- | Wire the JSON body of a registered node: its result is decoded as a partial
+--   update, and @null@ writes nothing. Absent when the node has no body.
+wireStateNode :: GraphSchema s u c -> StateNode s -> Maybe (WiredBody s u)
+wireStateNode schema node = fmap wire (nodeBody node)
+  where
+    wire body spec = do
+      v <- body (assembleState spec)
+      case v of
+        Null -> pure (Right (spec, []))
+        _ -> case schemaDecodeUpdate schema v of
+          Left e -> pure (Left (Errors.GraphError e))
+          Right u -> runWired schema (const (pure (NodeUpdate u))) spec
