@@ -2,8 +2,11 @@
 
 module LangGraph.Graph.SchemaSpec (spec) where
 
-import Data.Aeson (Value (Number), toJSON)
+import Data.Aeson
+  (Result (..), Value (Number, Object), fromJSON, object, toJSON, (.=))
+import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Text (Text)
+import qualified Data.Text as Text
 import LangGraph.Channels.Declare
   ( StateSpec
   , assembleState
@@ -48,9 +51,56 @@ intContext = ContextSpec toJSON $ \v -> case v of
   Number n -> Right (round n)
   _ -> Left "not a number"
 
+-- | Write the test state as a JSON object.
+encodeState :: State -> Value
+encodeState (State c t) = object ["count" .= c, "tags" .= t]
+
+-- | Read an update from a JSON object: only the named, declared fields are
+--   read; any other key is ignored.
+decodeUpdate :: Value -> Either Text Update
+decodeUpdate (Object o) = do
+  count <- case KeyMap.lookup "count" o of
+    Nothing -> Right Nothing
+    Just (Number n) -> Right (Just [Types.ChannelUpdateValue (round n)])
+    Just _ -> Left "count is not a number"
+  tags <- case KeyMap.lookup "tags" o of
+    Nothing -> Right Nothing
+    Just v -> case fromJSON v of
+      Success ts -> Right (Just [ts])
+      Error e -> Left (Text.pack e)
+  Right (Update count tags)
+decodeUpdate _ = Left "an update must be an object"
+
 spec :: Spec
 spec = describe "LangGraph.Graph.Schema" $ do
-  let schema = mkGraphSchema stateSpec infos
+  let schema = withStateCodec encodeState decodeUpdate (mkGraphSchema stateSpec infos)
+  it "a state round-trips through the state boundary" $ do
+    let st = State 3 ["a", "b"]
+        enc = schemaEncodeState schema st
+    enc `shouldBe` object ["count" .= (3 :: Int), "tags" .= ["a", "b" :: Text]]
+    case schemaDecodeUpdate schema enc of
+      Left err -> fail (show err)
+      Right upd -> case stepChannels (schemaStateSpec schema) upd of
+        Left err -> fail (show err)
+        Right (next, _) -> assembleState next `shouldBe` st
+  it "a decoded update writes only the fields it names" $
+    case schemaDecodeUpdate schema (object ["count" .= (2 :: Int)]) of
+      Left err -> fail (show err)
+      Right upd -> case stepChannels (schemaStateSpec schema) upd of
+        Left err -> fail (show err)
+        Right (next, _) -> assembleState next `shouldBe` State 2 []
+  it "a decoded update naming an undeclared field ignores it" $
+    case schemaDecodeUpdate schema (object ["count" .= (2 :: Int), "notes" .= ("ignored" :: Text)]) of
+      Left err -> fail (show err)
+      Right upd -> case stepChannels (schemaStateSpec schema) upd of
+        Left err -> fail (show err)
+        Right (next, _) -> assembleState next `shouldBe` State 2 []
+  it "a value that does not decode is a graph error" $ do
+    either Just (const Nothing) (schemaDecodeUpdate schema (toJSON ("x" :: Text)))
+      `shouldBe` Just (Types.InvalidUpdateError "Cannot decode the update: an update must be an object")
+    schemaDecodeContext (withContext intContext schema) (toJSON ("x" :: Text))
+      `shouldBe` Left (Types.InvalidUpdateError "Cannot decode the context: not a number")
+    schemaDecodeContext (withContext intContext schema) (toJSON (4 :: Int)) `shouldBe` Right 4
   it "reports its initial state, channels and context codec" $ do
     schemaInitial schema `shouldBe` State 0 []
     map infoName (schemaChannels schema) `shouldBe` ["count", "tags"]

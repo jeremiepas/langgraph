@@ -56,6 +56,14 @@ module LangGraph.Graph.Schema
   -- ^ Read the output schema fields, defaulting to the state schema.
   , schemaContext
   -- ^ Read the context codec of a schema.
+  , withStateCodec
+  -- ^ Declare how the state is written out and a partial update is read in.
+  , schemaEncodeState
+  -- ^ Write a state record out as JSON.
+  , schemaDecodeUpdate
+  -- ^ Read a partial update record from JSON.
+  , schemaDecodeContext
+  -- ^ Read a context value from JSON, failing with a 'GraphError'.
   ) where
 
 import Data.Aeson (Value)
@@ -65,6 +73,7 @@ import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import LangGraph.Channels.Declare (StateSpec, assembleState)
+import LangGraph.Types (GraphError (..))
 
 -- | The kind of channel that holds a field.
 data ChannelKind
@@ -123,6 +132,8 @@ data GraphSchema s u c = GraphSchema
   , gsInput :: Maybe [FieldInfo]
   , gsOutput :: Maybe [FieldInfo]
   , gsContext :: ContextSpec c
+  , gsEncodeState :: s -> Value
+  , gsDecodeUpdate :: Value -> Either Text u
   }
 
 -- | A refused schema declaration.
@@ -158,7 +169,10 @@ noContext = ContextSpec (const Aeson.Null) (const (Right ()))
 --
 -- The input and output schemas default to the state, and there is no context.
 mkGraphSchema :: StateSpec s u -> [FieldInfo] -> GraphSchema s u ()
-mkGraphSchema spec infos = GraphSchema spec infos Nothing Nothing noContext
+mkGraphSchema spec infos =
+  GraphSchema spec infos Nothing Nothing noContext
+    (const Aeson.Null)
+    (const (Left "no update codec declared for the schema"))
 
 -- | Check the fields of an input or output schema: no managed field, and no
 --   channel kind that differs from the state's.
@@ -251,3 +265,30 @@ schemaOutput g = maybe (schemaChannels g) id (gsOutput g)
 -- | Read the context codec of a schema.
 schemaContext :: GraphSchema s u c -> ContextSpec c
 schemaContext = gsContext
+
+-- | Declare how the state record is written out as JSON and how a partial
+--   update record is read from JSON. The update decoder is expected to leave
+--   out the fields the JSON does not name and to ignore fields no schema
+--   declares.
+withStateCodec ::
+  (s -> Value) -> (Value -> Either Text u) -> GraphSchema s u c -> GraphSchema s u c
+withStateCodec enc dec g = g { gsEncodeState = enc, gsDecodeUpdate = dec }
+
+-- | Write a state record out as JSON with the declared state codec.
+schemaEncodeState :: GraphSchema s u c -> s -> Value
+schemaEncodeState = gsEncodeState
+
+-- | Read a partial update record from JSON, failing with an
+--   'InvalidUpdateError' when the value does not decode.
+schemaDecodeUpdate :: GraphSchema s u c -> Value -> Either GraphError u
+schemaDecodeUpdate g v = either (Left . InvalidUpdateError . failure) Right (gsDecodeUpdate g v)
+  where
+    failure reason = "Cannot decode the update: " <> reason
+
+-- | Read a context value from JSON, failing with an 'InvalidUpdateError' when
+--   the value does not decode.
+schemaDecodeContext :: GraphSchema s u c -> Value -> Either GraphError c
+schemaDecodeContext g v =
+  either (Left . InvalidUpdateError . failure) Right (contextDecode (gsContext g) v)
+  where
+    failure reason = "Cannot decode the context: " <> reason
