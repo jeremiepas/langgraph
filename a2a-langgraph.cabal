@@ -391,6 +391,7 @@ test-suite spec
                   , LangGraph.ErrorsSpec
                   , LangGraph.Graph.MessageSpec
                   , LangGraph.Graph.SchemaSpec
+                  , LangGraph.Graph.StateSpec
                   , LangGraph.Interrupt.InterruptSpec
                   , LangGraph.LicenseSpec
                   , LangGraph.Prebuilt.InterruptSpec

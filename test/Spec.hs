@@ -121,6 +121,7 @@ import LangGraph.Checkpoint.Serde.EventHooksSpec qualified as EventHooksSpec
 import LangGraph.Checkpoint.Serde.SerdeSpec qualified as SerdeSpec
 import LangGraph.ErrorsSpec qualified as ErrorsSpec
 import LangGraph.Graph.SchemaSpec qualified as GraphSchemaSpec
+import LangGraph.Graph.StateSpec qualified as GraphStateSpec
 import LangGraph.Interrupt.InterruptSpec qualified as InterruptSpec
 import LangGraph.LicenseSpec qualified as LicenseSpec
 import LangGraph.Prebuilt.InterruptSpec qualified as PrebuiltInterruptSpec
@@ -281,6 +282,7 @@ main = hspec $ do
   UntrackedValueSpec.spec
   ErrorsSpec.spec
   GraphSchemaSpec.spec
+  GraphStateSpec.spec
   InterruptSpec.spec
   LicenseSpec.spec
   PrebuiltInterruptSpec.spec
