@@ -16,12 +16,13 @@ import LangGraph.Graph.Schema
   , withManaged
   , withStateCodec
   )
-import LangGraph.Graph.State (CompiledGraph (..), CompiledNode (..), wireStateNode)
+import LangGraph.Graph.State (CompiledBranch (..), CompiledGraph (..), CompiledNode (..), runBranch, wireStateNode)
+import LangGraph.Prebuilt.Tool (Tool (..), ToolResult (..), mkTool)
 import LangGraph.Types (ChannelUpdate (..))
 import Data.Text (Text)
 import qualified Data.Text as Text
 import LangChain.Core.Messages.AI (newAIMessage)
-import LangChain.Core.Messages.Base (Content (..), emptyBaseMessage)
+import LangChain.Core.Messages.Base (Content (..), emptyBaseMessage, setMessageName)
 import LangChain.Core.Messages.Human (HumanMessage (..))
 import LangChain.Core.Messages.Tool (ToolMessage (..))
 import LangGraph.Graph.Message
@@ -149,3 +150,64 @@ spec = describe "LangGraph.Prebuilt.Agent" $ do
   it "only the first three unmatched calls are named" $ do
     let history = [ai "" (map call ["a1", "a2", "a3", "a4"])]
     chatHistoryError history `shouldSatisfy` maybe False (\m -> "a3" `Text.isInfixOf` m && not ("a4" `Text.isInfixOf` m))
+  describe "the tool-calling loop" $ do
+    let echoTool name direct =
+          (mkTool name "echo" (object []) [] (\_ _ -> pure (Right (ToolText (name <> "-out")))))
+            { toolReturnDirect = direct
+            }
+        callOf n i = ToolCall (Just i) n (object []) (Just "tool_call")
+        model = scriptedModel (const (ai "x" []))
+        build version tools =
+          either (fail . show) pure $
+            createReactAgent ((agentOptions model tools agentSchemaOk messagesStateMessages) {agentVersion = version})
+        stateOf ms =
+          either (fail . show) (pure . fst) $
+            stepChannels (schemaStateSpec agentSchemaOk) (MessagesUpdate (Just [ChannelUpdateValue ms]))
+        routeOf cg src ms = do
+          sp <- stateOf ms
+          case [cbSpec b | b <- cgBranches cg, cbSource b == src] of
+            [b] -> runBranch b (assembleState sp) >>= either (fail . show) pure
+            _ -> fail "no branch"
+        runNode cg name ms = do
+          sp <- stateOf ms
+          case lookup name (cgNodes cg) >>= wireStateNode agentSchemaOk . cnNode of
+            Nothing -> fail "no node"
+            Just wired -> wired sp >>= either (fail . show) (pure . assembleState . fst)
+        calls2 = [human "go", ai "" [callOf "tool1" "c1", callOf "tool2" "c2"]]
+    it "the v2 route schedules one task per tool call" $ do
+      cg <- build "v2" [echoTool "tool1" False, echoTool "tool2" False]
+      map fst (cgNodes cg) `shouldBe` ["agent", "tools"]
+      routeOf cg "agent" calls2 `shouldReturn` ["tools", "tools"]
+    it "the v1 route schedules the tool node once" $ do
+      cg <- build "v1" [echoTool "tool1" False, echoTool "tool2" False]
+      routeOf cg "agent" calls2 `shouldReturn` ["tools"]
+    it "a plain answer ends the run" $ do
+      cg <- build "v2" [echoTool "tool1" False]
+      routeOf cg "agent" [human "go", ai "done" []] `shouldReturn` ["__end__"]
+    it "the tool node answers every call in call order and loops back" $ do
+      cg <- build "v1" [echoTool "tool1" False, echoTool "tool2" False]
+      MessagesState out <- runNode cg "tools" calls2
+      map messageText out `shouldBe` ["go", "", "tool1-out", "tool2-out"]
+      cgStartWrites cg `shouldBe` ["branch:to:agent"]
+      (cnWrites <$> lookup "tools" (cgNodes cg)) `shouldBe` Just ["branch:to:agent"]
+    it "a tool that returns directly ends the run" $ do
+      cg <- build "v2" [echoTool "tool1" True, echoTool "tool2" False]
+      let named n i t = MessageTool (ToolMessage (setMessageName (Just n) (emptyBaseMessage (TextContent t))) i Nothing MessageSuccess)
+      routeOf cg "tools" (calls2 ++ [named "tool1" "c1" "o"]) `shouldReturn` ["__end__"]
+      routeOf cg "tools" (calls2 ++ [named "tool2" "c2" "o"]) `shouldReturn` ["agent"]
+    it "hooks run before and after the model" $ do
+      let hook = const (pure (object []))
+          opts =
+            (agentOptions model [echoTool "tool1" False] agentSchemaOk messagesStateMessages)
+              { agentPreModelHook = Just hook
+              , agentPostModelHook = Just hook
+              }
+      cg <- either (fail . show) pure (createReactAgent opts)
+      map fst (cgNodes cg) `shouldBe` ["agent", "pre_model_hook", "post_model_hook", "tools"]
+      cgStartWrites cg `shouldBe` ["branch:to:pre_model_hook"]
+      map cbSource (cgBranches cg) `shouldBe` ["post_model_hook"]
+      (cnWrites <$> lookup "tools" (cgNodes cg)) `shouldBe` Just ["branch:to:pre_model_hook"]
+    it "an unsupported version is refused" $ do
+      msg <- refused (createReactAgent ((agentOptions model [] agentSchemaOk messagesStateMessages) {agentVersion = "v3"}))
+      msg `shouldSatisfy` Text.isInfixOf "v1"
+      msg `shouldSatisfy` Text.isInfixOf "v2"

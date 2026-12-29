@@ -14,6 +14,12 @@
 -- limit would be exceeded. Every tool call in the history must have a result
 -- before the model is called.
 --
+-- The @tools@ node runs the tool node on the state; a hook is a node that runs
+-- before or after the model. The @v2@ route returns one @tools@ key per tool
+-- call, so one task is scheduled per call; the tool messages of that route
+-- carry an identifier built from the call, so a call run by two tasks is
+-- written once.
+--
 -- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
 module LangGraph.Prebuilt.Agent
   ( AgentError (..)
@@ -26,6 +32,7 @@ module LangGraph.Prebuilt.Agent
   , chatHistoryError
   , validateChatHistory
   , modelInput
+  , supportedVersions
   ) where
 
 import Control.Exception (Exception, throwIO)
@@ -34,13 +41,25 @@ import Data.Maybe (isJust, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
-import LangChain.Core.Messages.Base (Content (..), emptyBaseMessage)
+import LangChain.Core.Messages.Base (Content (..), emptyBaseMessage, setMessageId)
+import LangChain.Core.Messages.Tool (ToolMessage (..))
 import LangChain.Core.Messages.System (SystemMessage (..))
 import LangChain.Core.Messages (messageToValue)
-import LangGraph.Graph.Message (Message (..), ToolCall (..), messageToolCallId, messageToolCalls)
-import LangGraph.Graph.Schema (FieldInfo (..), GraphSchema, schemaChannels, schemaManaged)
+import LangGraph.Graph.Message
+  ( Message (..)
+  , Role (..)
+  , ToolCall (..)
+  , messageName
+  , messageRole
+  , messageToolCallId
+  , messageToolCalls
+  )
+import LangGraph.Graph.Schema (FieldInfo (..), GraphSchema, schemaChannels, schemaEncodeState, schemaManaged)
 import LangGraph.Graph.State
-  ( CompiledGraph
+  ( BranchSpec (..)
+  , CompiledGraph
+  , NodeBody
+  , addConditionalEdges
   , addEdge
   , addNode
   , compileGraph
@@ -50,7 +69,15 @@ import LangGraph.Graph.State
   , stateNode
   )
 import LangGraph.Prebuilt.Model (ChatModel (..), Prompt (..))
-import LangGraph.Prebuilt.Tool (Tool)
+import LangGraph.Prebuilt.Tool (Tool (..))
+import LangGraph.Prebuilt.ToolNode
+  ( ToolNodeInput (..)
+  , ToolNodeOutput (..)
+  , ToolNodeUpdate (..)
+  , ToolOutput (..)
+  , mkToolNode
+  , runToolNode
+  )
 import LangGraph.Runtime (defaultRuntime)
 
 -- | An error of the agent: a refused prompt or a refused chat history.
@@ -134,12 +161,23 @@ data AgentOptions s u c = AgentOptions
     agentPrompt :: Maybe Prompt
   , -- | The JSON schema of the structured response, if one is wanted.
     agentResponseFormat :: Maybe Value
+  , -- | The route version: @v1@ or @v2@.
+    agentVersion :: Text
+  , -- | A node that runs before each model call (@pre_model_hook@), if any.
+    agentPreModelHook :: Maybe (NodeBody s)
+  , -- | A node that runs after each model call (@post_model_hook@), if any.
+    agentPostModelHook :: Maybe (NodeBody s)
   }
 
--- | The options of an agent with no prompt and no response format.
+-- | The route versions the builder accepts.
+supportedVersions :: [Text]
+supportedVersions = ["v1", "v2"]
+
+-- | The options of an agent with no prompt, no response format, no hook and
+-- the @v2@ route.
 agentOptions :: ChatModel -> [Tool] -> GraphSchema s u c -> (s -> [Message]) -> AgentOptions s u c
 agentOptions model tools schema getMessages =
-  AgentOptions model tools schema getMessages Nothing Nothing
+  AgentOptions model tools schema getMessages Nothing Nothing "v2" Nothing Nothing
 
 -- | The keys the state schema must hold: @messages@, @remaining_steps@ and,
 -- when a response format is given, @structured_response@.
@@ -166,35 +204,97 @@ checkStateSchema withResponse schema
 
 -- | Build the agent graph from a chat model and options.
 --
--- The state schema is checked first. With no tool, the graph holds a single
--- @agent@ node that starts the run and ends it; with a response format it is
--- followed by a @generate_structured_response@ node that stores the result in
--- @structured_response@. The model receives the checked history with the
--- prompt applied. Tool calling is not assembled yet, so a non-empty tool list
--- is refused.
+-- The version and the state schema are checked first. The graph starts at the
+-- pre-model hook when there is one, else at @agent@. With tools, the node
+-- after the model (the post-model hook or @agent@) routes to @tools@ (one key
+-- in @v1@, one per call in @v2@), to the structured-response node or to the
+-- end, and @tools@ routes back to the entry point, or to the end when a tool
+-- that returns directly has answered. With no tool, the model node goes to the
+-- structured-response node (a @generate_structured_response@ node that stores
+-- the result in @structured_response@) or ends the run. The model receives the
+-- checked history with the prompt applied.
 createReactAgent :: AgentOptions s u c -> Either AgentError (CompiledGraph s u c)
 createReactAgent opts = do
+  if agentVersion opts `elem` supportedVersions
+    then Right ()
+    else
+      Left
+        ( AgentError
+            ( "Invalid version "
+                <> agentVersion opts
+                <> ", supported versions are "
+                <> Text.intercalate ", " supportedVersions
+                <> "."
+            )
+        )
   checkStateSchema (isJust format) (agentSchema opts)
-  if null (agentTools opts) then Right () else Left (AgentError "Tool calling is not supported yet.")
-  let model = agentModel opts
+  let tools = agentTools opts
+      model = if null tools then agentModel opts else chatBindTools (agentModel opts) tools
+      getMessages = agentGetMessages opts
       agentBody st = do
-        input <- modelInput (agentPrompt opts) (agentGetMessages opts st)
+        input <- modelInput (agentPrompt opts) (getMessages st)
         reply <- chatInvoke model input defaultRuntime
         pure (object ["messages" .= [messageToValue reply]])
       structuredBody schemaValue st = do
-        value <- chatStructured model schemaValue (agentGetMessages opts st) defaultRuntime
+        value <- chatStructured model schemaValue (getMessages st) defaultRuntime
         pure (object ["structured_response" .= value])
       structuredName = "generate_structured_response"
+      afterAgent = maybe endNode (const structuredName) format
+      entry = maybe "agent" (const "pre_model_hook") (agentPreModelHook opts)
+      modelSide = maybe "agent" (const "post_model_hook") (agentPostModelHook opts)
+      toolsNode = mkToolNode tools
+      perCall = agentVersion opts == "v2"
+      toolsBody st = do
+        out <- runToolNode toolsNode defaultRuntime (InputState (schemaEncodeState (agentSchema opts) st))
+        pure (object ["messages" .= map (messageToValue . stamp perCall) (outputMessages out)])
+      direct = [toolName t | t <- tools, toolReturnDirect t]
+      routeModel st = pure $ case reverse (getMessages st) of
+        m : _
+          | messageRole m == Assistant
+          , calls@(_ : _) <- messageToolCalls m ->
+              if perCall then map (const "tools") calls else ["tools"]
+        _ -> [afterAgent]
+      routeTools st =
+        let answered = takeWhile ((/= Assistant) . messageRole) (reverse (getMessages st))
+         in pure [if any (maybe False (`elem` direct) . messageName) answered then endNode else entry]
+      branch f = BranchSpec "route" f Nothing
       built = do
         g0 <- addNode "agent" (stateNode agentBody) (newStateGraph (agentSchema opts))
-        g1 <- setEntryPoint "agent" g0
-        case format of
-          Nothing -> addEdge "agent" endNode g1
+        g1 <- case agentPreModelHook opts of
+          Nothing -> Right g0
+          Just hook -> addNode "pre_model_hook" (stateNode hook) g0 >>= addEdge "pre_model_hook" "agent"
+        g2 <- case agentPostModelHook opts of
+          Nothing -> Right g1
+          Just hook -> addNode "post_model_hook" (stateNode hook) g1 >>= addEdge "agent" "post_model_hook"
+        g3 <- setEntryPoint entry g2
+        g4 <- case format of
+          Nothing -> Right g3
           Just fmt -> do
-            g2 <- addNode structuredName (stateNode (structuredBody fmt)) g1
-            g3 <- addEdge "agent" structuredName g2
-            addEdge structuredName endNode g3
+            g <- addNode structuredName (stateNode (structuredBody fmt)) g3
+            addEdge structuredName endNode g
+        if null tools
+          then addEdge modelSide afterAgent g4
+          else do
+            g5 <- addNode "tools" (stateNode toolsBody) g4
+            g6 <- addConditionalEdges modelSide (branch routeModel) g5
+            if null direct
+              then addEdge "tools" entry g6
+              else addConditionalEdges "tools" (branch routeTools) g6
   g <- either (Left . AgentError . Text.pack . show) Right built
   either (Left . AgentError . Text.pack . show) Right (compileGraph [] g)
   where
     format = agentResponseFormat opts
+
+-- | The tool messages of a tool node output.
+outputMessages :: ToolNodeOutput -> [Message]
+outputMessages out = case out of
+  OutputList os -> [m | ToolOutputMessage m <- os]
+  OutputMapping _ ms -> ms
+  OutputUpdates us -> [m | UpdateMessage _ m <- us]
+
+-- | Give a tool message an identifier built from its call, when asked, so the
+-- same call run by two tasks writes one message.
+stamp :: Bool -> Message -> Message
+stamp True (MessageTool tm) =
+  MessageTool tm {toolMessageBase = setMessageId (Just ("tool-" <> toolMessageCallId tm)) (toolMessageBase tm)}
+stamp _ m = m
