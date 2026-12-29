@@ -34,6 +34,10 @@ module LangGraph.Graph.Schema
   -- ^ Declare the input schema of a schema.
   , withOutputSchema
   -- ^ Declare the output schema of a schema.
+  , withInputFields
+  -- ^ Declare the input schema by field names.
+  , withOutputFields
+  -- ^ Declare the output schema by field names.
   , withContext
   -- ^ Declare the context codec of a schema.
   , withManaged
@@ -129,6 +133,9 @@ data SchemaError
   | -- | A field given different channel kinds by two schemas, with the field
     --   name and the two kinds.
     ChannelKindConflict Text ChannelKind ChannelKind
+  | -- | A field named in an input or output schema that the state does not
+    --   declare, with the field name and the schema it was named in.
+    UnknownField Text Text
   deriving stock (Eq)
 
 -- | Show the message of a schema error, naming the field.
@@ -139,6 +146,9 @@ instance Show SchemaError where
   show (ChannelKindConflict field a b) =
     "Field " ++ Text.unpack field ++ " has conflicting channel kinds: "
       ++ show a ++ " and " ++ show b
+  show (UnknownField field schema) =
+    "Field " ++ Text.unpack field ++ " is not declared in the state schema, "
+      ++ "so it cannot be used in an " ++ Text.unpack schema ++ " schema"
 
 -- | The context codec of a schema with no context.
 noContext :: ContextSpec ()
@@ -176,6 +186,32 @@ withInputSchema infos g = do
 withOutputSchema :: [FieldInfo] -> GraphSchema s u c -> Either SchemaError (GraphSchema s u c)
 withOutputSchema infos g = do
   checkPart "output" (gsState g) infos
+  pure g { gsOutput = Just infos }
+
+-- | Resolve field names against the declared state fields, refusing a managed
+--   name and a name the state does not declare.
+resolveNames :: Text -> [Text] -> GraphSchema s u c -> Either SchemaError [FieldInfo]
+resolveNames schema names g = mapM resolve names
+  where
+    resolve name = case find ((== name) . infoName) (gsState g) of
+      Nothing -> Left (UnknownField name schema)
+      Just info
+        | isJust (infoManaged info) || infoKind info == ManagedKind ->
+            Left (ManagedFieldNotPermitted name schema)
+        | otherwise -> Right info
+
+-- | Declare the input schema by field names, refusing a managed name or a name
+--   the state does not declare, naming the field.
+withInputFields :: [Text] -> GraphSchema s u c -> Either SchemaError (GraphSchema s u c)
+withInputFields names g = do
+  infos <- resolveNames "input" names g
+  pure g { gsInput = Just infos }
+
+-- | Declare the output schema by field names, refusing a managed name or a name
+--   the state does not declare, naming the field.
+withOutputFields :: [Text] -> GraphSchema s u c -> Either SchemaError (GraphSchema s u c)
+withOutputFields names g = do
+  infos <- resolveNames "output" names g
   pure g { gsOutput = Just infos }
 
 -- | Declare the context codec of a schema.

@@ -74,6 +74,21 @@ spec = describe "LangGraph.Graph.Schema" $ do
       `shouldBe` "Field remaining_steps: managed values are not permitted in an input schema"
     fmap (const ()) (withOutputSchema [managed] base)
       `shouldBe` Left (ManagedFieldNotPermitted "remaining_steps" "output")
+  it "input and output fields are checked against the declared channels" $ do
+    let base = withManaged "remaining_steps" RemainingStepsSpec schema
+    fmap (map infoName . schemaInput) (withInputFields ["tags"] base) `shouldBe` Right ["tags"]
+    fmap (map infoName . schemaOutput) (withOutputFields ["count", "tags"] base)
+      `shouldBe` Right ["count", "tags"]
+    fmap (const ()) (withInputFields ["ghost"] base) `shouldBe` Left (UnknownField "ghost" "input")
+    fmap (const ()) (withOutputFields ["ghost"] base) `shouldBe` Left (UnknownField "ghost" "output")
+    show (UnknownField "ghost" "input")
+      `shouldBe` "Field ghost is not declared in the state schema, so it cannot be used in an input schema"
+  it "a managed name is refused in input and output fields" $ do
+    let base = withManaged "remaining_steps" RemainingStepsSpec schema
+    fmap (const ()) (withInputFields ["count", "remaining_steps"] base)
+      `shouldBe` Left (ManagedFieldNotPermitted "remaining_steps" "input")
+    fmap (const ()) (withOutputFields ["remaining_steps"] base)
+      `shouldBe` Left (ManagedFieldNotPermitted "remaining_steps" "output")
   it "two schemas giving a field different channel kinds are refused" $
     fmap (const ()) (withInputSchema [FieldInfo "count" TopicKind Nothing] schema)
       `shouldBe` Left (ChannelKindConflict "count" LastValueKind TopicKind)
