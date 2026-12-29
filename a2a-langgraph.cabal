@@ -395,6 +395,7 @@ test-suite spec
                   , LangGraph.Interrupt.InterruptSpec
                   , LangGraph.LicenseSpec
                   , LangGraph.Prebuilt.InterruptSpec
+                  , LangGraph.Prebuilt.ModelSpec
                   , LangGraph.Prebuilt.ToolNodeSpec
                   , LangGraph.Prebuilt.ToolSpec
                   , LangGraph.Prebuilt.ValidationSpec
