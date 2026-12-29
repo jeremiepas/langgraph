@@ -60,6 +60,10 @@ ok = either (error . show) id
 withAgent :: StateGraph () () ()
 withAgent = ok (addNode "agent" (stateNode body) (newStateGraph schema))
 
+-- | Drop the result of a builder call.
+void' :: Either StateGraphError a -> Either StateGraphError ()
+void' = fmap (const ())
+
 -- | The error of a failed call, or a test failure.
 failure :: Either StateGraphError a -> IO StateGraphError
 failure = either pure (const (expectationFailure "expected an error" >> fail "no error"))
@@ -90,7 +94,7 @@ spec = describe "LangGraph.Graph.State" $ do
         dflt = ok' (mkTimeoutPolicy (Just 9) Nothing)
         g0 = ok (addNode "own" (stateNode body) {nodeTimeout = Just own} (newStateGraph schema))
         g1 = ok (addNode "plain" (stateNode body) g0)
-        g = setNodeDefaults noDefaults {defaultTimeout = Just dflt} g1
+        g = ok (setNodeDefaults noDefaults {defaultTimeout = Just dflt} g1)
     [(n, nodeTimeout x) | (n, x) <- resolvedNodes g]
       `shouldBe` [("own", Just own), ("plain", Just dflt)]
   it "a join waits for both sources" $ do
@@ -216,12 +220,33 @@ spec = describe "LangGraph.Graph.State" $ do
         dflt = ok' (mkTimeoutPolicy (Just 9) Nothing)
         g0 = ok (addNode "own" (stateNode body) {nodeTimeout = Just own} (newStateGraph schema))
         g1 = ok (addNode "plain" (stateNode body) g0)
-        g = setNodeDefaults noDefaults {defaultTimeout = Just dflt} (ok (setEntryPoint "own" g1))
+        g = ok (setNodeDefaults noDefaults {defaultTimeout = Just dflt} (ok (setEntryPoint "own" g1)))
     case compileGraph [] g of
       Left e -> expectationFailure (show e)
       Right cg ->
         [(n, nodeTimeout (cnNode x)) | (n, x) <- cgNodes cg]
           `shouldBe` [("own", Just own), ("plain", Just dflt)]
+  it "a compiled builder refuses every later change and the graph is unchanged" $ do
+    let g = ok (setEntryPoint "agent" withAgent)
+    (cg, done) <- either (\e -> expectationFailure (show e) >> fail "compile") pure (compileBuilder [] g)
+    isCompiled done `shouldBe` True
+    mapM_
+      (\r -> failure r >>= (`shouldBe` AlreadyCompiled))
+      [ void' (addNode "late" (stateNode body) done)
+      , void' (addEdge "agent" "__end__" done)
+      , void' (addJoin ["agent"] "__end__" done)
+      , void' (setEntryPoint "agent" done)
+      , void' (setFinishPoint "agent" done)
+      , void' (addSequence [("s", stateNode body)] done)
+      , void' (setNode "agent" body done)
+      , void' (setNodeDefaults noDefaults done)
+      , void' (addConditionalEdges "agent" (BranchSpec "r" (\_ -> pure []) Nothing) done)
+      ]
+    map fst (cgNodes cg) `shouldBe` ["agent"]
+    map fst (graphNodes done) `shouldBe` ["agent"]
+    case compileGraph [] done of
+      Left e -> expectationFailure (show e)
+      Right cg2 -> map fst (cgNodes cg2) `shouldBe` ["agent"]
   it "a two-node typed graph increments a counter then appends to a topic" $ do
     let inc = wireBody stSchema $ \st ->
           pure (NodeUpdate noUp {upCount = Just [Types.ChannelUpdateValue (stCount st + 1)]})

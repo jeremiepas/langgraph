@@ -105,6 +105,10 @@ module LangGraph.Graph.State
   -- ^ The name of the start channel.
   , compileGraph
   -- ^ Validate and compile a builder.
+  , compileBuilder
+  -- ^ Compile a builder and mark it compiled.
+  , isCompiled
+  -- ^ Tell whether a builder has compiled.
   , NodeResult (..)
   -- ^ What a typed node body returns: an update, a command or a list of results.
   , WiredBody
@@ -169,6 +173,7 @@ data StateGraph s u c = StateGraph
   , sgEdges :: [(Text, Text)]
   , sgJoins :: [([Text], Text)]
   , sgBranches :: [(Text, BranchSpec s)]
+  , sgCompiled :: Bool
   }
 
 -- | A key returned by a routing function.
@@ -220,6 +225,8 @@ data StateGraphError
     MissingEntryPoint
   | -- | An interrupt names a node that does not exist.
     UnknownInterruptNode Text
+  | -- | The builder has compiled and accepts no more change.
+    AlreadyCompiled
   deriving stock (Eq)
 
 -- | Show the message of a builder error, naming the node and the reason.
@@ -238,6 +245,7 @@ instance Show StateGraphError where
   show (UnknownRouteKey k) = "Route key `" ++ Text.unpack k ++ "` is not in the path map."
   show EmptySequence = "Sequence requires at least one node."
   show MissingEntryPoint = "Graph must have an entry point: add an edge from `__start__`."
+  show AlreadyCompiled = "The graph is already compiled; the builder accepts no more change."
   show (UnknownInterruptNode n) = "Interrupt node `" ++ Text.unpack n ++ "` not found."
   show (UnknownBranchTarget s b t) =
     "At '" ++ Text.unpack s ++ "' node, branch `" ++ Text.unpack b ++ "` maps to unknown target `"
@@ -266,12 +274,22 @@ deferredNode = StateNode Nothing Nothing Nothing Nothing
 
 -- | Create a builder from a schema: no node and no default policy.
 newStateGraph :: GraphSchema s u c -> StateGraph s u c
-newStateGraph schema = StateGraph schema [] noDefaults [] [] []
+newStateGraph schema = StateGraph schema [] noDefaults [] [] [] False
 
 -- | Set the builder defaults; they are applied to every node that leaves a
 --   policy unset when the graph is compiled.
-setNodeDefaults :: NodeDefaults -> StateGraph s u c -> StateGraph s u c
-setNodeDefaults d g = g {sgDefaults = d}
+setNodeDefaults :: NodeDefaults -> StateGraph s u c -> Either StateGraphError (StateGraph s u c)
+setNodeDefaults d g = do
+  checkOpen g
+  pure g {sgDefaults = d}
+
+-- | Refuse a change to a builder that has compiled.
+checkOpen :: StateGraph s u c -> Either StateGraphError ()
+checkOpen g = if sgCompiled g then Left AlreadyCompiled else Right ()
+
+-- | Tell whether a builder has compiled; it then refuses every change.
+isCompiled :: StateGraph s u c -> Bool
+isCompiled = sgCompiled
 
 -- | Check a node name against the reserved names and characters and the
 --   registered nodes.
@@ -287,6 +305,7 @@ checkName name g
 --   use 'addDeferredNode' to register without a body.
 addNode :: Text -> StateNode s -> StateGraph s u c -> Either StateGraphError (StateGraph s u c)
 addNode name node g = do
+  checkOpen g
   checkName name g
   pure g {sgNodes = sgNodes g ++ [(name, node)]}
 
@@ -299,6 +318,7 @@ addDeferredNode name node = addNode name node {nodeBody = Nothing}
 -- | Set the body of a registered node, failing when the node is unknown.
 setNode :: Text -> NodeBody s -> StateGraph s u c -> Either StateGraphError (StateGraph s u c)
 setNode name body g
+  | sgCompiled g = Left AlreadyCompiled
   | isJust (lookup name (sgNodes g)) =
       pure g {sgNodes = [(n, if n == name then x {nodeBody = Just body} else x) | (n, x) <- sgNodes g]}
   | otherwise = Left (UnknownNode name)
@@ -333,6 +353,7 @@ resolvedNodes g = [(n, resolve x) | (n, x) <- sgNodes g]
 --   the target must be @__end__@ or registered.
 checkEndpoints :: [Text] -> Text -> StateGraph s u c -> Either StateGraphError ()
 checkEndpoints sources target g = do
+  checkOpen g
   mapM_ (\s -> if s == endNode then Left EdgeFromEnd else Right ()) sources
   if target == startNode then Left EdgeToStart else Right ()
   mapM_ (\s -> known s startNode) sources
@@ -383,6 +404,7 @@ runBranch b st = mapM one <$> branchRoute b st
 --   at compile with 'checkBranchTargets'.
 addConditionalEdges :: Text -> BranchSpec s -> StateGraph s u c -> Either StateGraphError (StateGraph s u c)
 addConditionalEdges source b g = do
+  checkOpen g
   if source == endNode then Left EdgeFromEnd else Right ()
   if source == startNode || isJust (lookup source (sgNodes g)) then Right () else Left (UnknownNode source)
   if any (\(s, x) -> s == source && branchName x == branchName b) (sgBranches g)
@@ -397,6 +419,7 @@ addConditionalEdges source b g = do
 addSequence :: [(Text, StateNode s)] -> StateGraph s u c -> Either StateGraphError (StateGraph s u c)
 addSequence [] _ = Left EmptySequence
 addSequence nodes g = do
+  checkOpen g
   g' <- foldl (\acc (n, x) -> acc >>= addNode n x) (Right g) nodes
   let names = map fst nodes
   foldl (\acc (a, b) -> acc >>= addEdge a b) (Right g') (zip names (drop 1 names))
@@ -570,6 +593,14 @@ compileGraph interrupts g = do
     targets b = case branchPathMap b of
       Nothing -> Nothing
       Just (PathMap m) -> Just [branchToChannel t | (_, t) <- m, t /= endNode]
+
+-- | Compile a builder like 'compileGraph' and return it marked compiled. The
+--   marked builder refuses every later node, edge, branch, sequence or setter
+--   call with 'AlreadyCompiled', so the compiled graph stays as it was.
+compileBuilder :: [Text] -> StateGraph s u c -> Either StateGraphError (CompiledGraph s u c, StateGraph s u c)
+compileBuilder interrupts g = do
+  cg <- compileGraph interrupts g
+  pure (cg, g {sgCompiled = True})
 
 -- | What a typed node body returns: a partial update, a command (whose update
 --   is a JSON partial update) or a list of results applied in order.
