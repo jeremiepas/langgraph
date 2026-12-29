@@ -1,88 +1,125 @@
--- | Human-in-the-loop interruption types.
---
--- A node surfaces a request to a human with 'HumanInterrupt', the human
--- answers with a 'HumanResponse'. The optional 'HumanInterruptConfig' of a
--- node decides whether the interrupt exposes an allowlist of tools the human
--- may accept, an edit list of tools the human may edit, and an argument
--- description. An 'ActionRequest' is the tool call awaiting the human review.
 -- Copyright (c) 2024 LangChain, Inc.
 -- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
 -- Licensed under the MIT License; see LICENSE.
-
--- |
--- The human-in-the-loop interruption types.
-
+--
+-- | The human-review records of the prebuilt agent.
+--
+-- A node surfaces a 'HumanInterrupt' to a human: the 'ActionRequest' under
+-- review, the 'HumanInterruptConfig' flags that say which answers are
+-- allowed, and an optional description. The human answers with a
+-- 'HumanResponse'.
+--
+-- Every record has required fields, so a record that leaves one out does not
+-- build. A 'HumanResponse' is a sum whose constructors carry exactly the
+-- payload of their kind, so an accept response with text cannot be
+-- constructed; 'mkHumanResponse' checks a dynamic kind and payload pair.
 module LangGraph.Prebuilt.Interrupt
   ( HumanInterruptConfig (..)
   , ActionRequest (..)
   , HumanInterrupt (..)
   , HumanResponse (..)
+  , HumanResponseKind (..)
+  , HumanPayload (..)
+  , humanResponseKind
+  , humanResponsePayload
+  , mkHumanResponse
   ) where
 
-import Data.Aeson (Value)
+import Data.Aeson (Object)
 import Data.Text (Text)
 
--- | The human-review interrupt configuration of a node.
---
--- The configuration mirrors the Python @HumanInterruptConfig@ metadata: it
--- controls which tool calls the reviewer may accept, edit, or respond to from
--- the interrupt payload. All three lists are optional; each entry is the name
--- of a tool for which the corresponding action is allowed.
+-- | Which answers a human may give to a 'HumanInterrupt'. The four flags are
+-- independent.
 data HumanInterruptConfig = HumanInterruptConfig
-  { -- | The tool calls the reviewer may accept from interrupts raised by a
-    --   node with this configuration, or 'Nothing' when any tool call may be
-    --   accepted.
-    hicAllowAccept :: Maybe [Text]
-  , -- | The tool calls the reviewer may edit before resuming, or 'Nothing'
-    --   when no tool call may be edited.
-    hicAllowEdit :: Maybe [Text]
-  , -- | Whether the reviewer may respond to the interrupt instead of
-    --   accepting, editing, or ignoring it, or 'Nothing' to default to
-    --   'True'.
-    hicAllowRespond :: Maybe Bool
+  { hicAllowIgnore :: !Bool
+    -- ^ Whether the human may ignore the action.
+  , hicAllowRespond :: !Bool
+    -- ^ Whether the human may answer with text.
+  , hicAllowEdit :: !Bool
+    -- ^ Whether the human may edit the action request.
+  , hicAllowAccept :: !Bool
+    -- ^ Whether the human may accept the action as requested.
   }
   deriving (Eq, Show)
 
--- | A request to review a tool call, sent by 'HumanInterrupt'.
---
--- This mirrors the Python @ActionRequest@ payload. It carries the name of the
--- tool that made the call, the JSON arguments of the call, and a description
--- of what the call will do.
+-- | The action under review: its name and its argument object.
 data ActionRequest = ActionRequest
-  { arAction :: Text
-    -- ^ The name of the tool making the request.
-  , arArgs :: Value
-    -- ^ The JSON arguments of the tool call.
-  , arDescription :: Text
-    -- ^ A description of what the tool call does, shown to the reviewer.
+  { arAction :: !Text
+    -- ^ The name of the action, for example a tool name.
+  , arArgs :: !Object
+    -- ^ The arguments of the action.
   }
   deriving (Eq, Show)
 
--- | An interrupt that asks a human to review an 'ActionRequest'.
---
--- A node raises this with its human‑review 'HumanInterruptConfig' and the
--- action requests awaiting review.
+-- | An interrupt that asks a human to review an action.
 data HumanInterrupt = HumanInterrupt
-  { hiActionRequest :: [ActionRequest]
-    -- ^ The action requests awaiting review, in request order.
-  , hiConfig :: Maybe HumanInterruptConfig
-    -- ^ The review configuration, or 'Nothing' when the node has none.
+  { hiActionRequest :: !ActionRequest
+    -- ^ The action under review.
+  , hiConfig :: !HumanInterruptConfig
+    -- ^ The answers the human may give.
+  , hiDescription :: !(Maybe Text)
+    -- ^ An optional description shown to the human.
   }
   deriving (Eq, Show)
 
--- | A human's answer to a 'HumanInterrupt'.
---
--- In the Python @langgraph.types@ module the payload is a dictionary; here it
--- is a sum type to avoid parsing free‑form JSON. It carries the answer to the
--- pending action request.
+-- | A human's answer to a 'HumanInterrupt'. Each constructor carries the
+-- payload of its kind and nothing else.
 data HumanResponse
-  = -- | The human accepted the pending action, optionally rewriting its
-    --   arguments, with a comment shown to the requester.
-    HiApprove !(Maybe Text) !(Maybe Text)
-  | -- | The human rejected the pending action, with a comment explaining why.
-    HiReject !(Maybe Text)
-  | -- | The human answered the interrupt with a free‑form payload.
-    --   The payload mirrors the @args@ of the Python @Response@ dictionary.
-    HiRespond !Value
+  = -- | Accept the action as requested; no payload.
+    HumanAccept
+  | -- | Ignore the action; no payload.
+    HumanIgnore
+  | -- | Answer with text.
+    HumanRespond !Text
+  | -- | Edit the action: the payload is the edited action request.
+    HumanEdit !ActionRequest
   deriving (Eq, Show)
 
+-- | The kind of a 'HumanResponse'.
+data HumanResponseKind
+  = KindAccept
+  | KindIgnore
+  | KindResponse
+  | KindEdit
+  deriving (Eq, Show, Enum, Bounded)
+
+-- | A response payload, as supplied next to a kind.
+data HumanPayload
+  = -- | The text of a response.
+    PayloadText !Text
+  | -- | The action request of an edit.
+    PayloadAction !ActionRequest
+  deriving (Eq, Show)
+
+-- | The kind of a response.
+humanResponseKind :: HumanResponse -> HumanResponseKind
+humanResponseKind r = case r of
+  HumanAccept -> KindAccept
+  HumanIgnore -> KindIgnore
+  HumanRespond _ -> KindResponse
+  HumanEdit _ -> KindEdit
+
+-- | The payload of a response: absent for accept and ignore, text for a
+-- response and an action request for an edit.
+humanResponsePayload :: HumanResponse -> Maybe HumanPayload
+humanResponsePayload r = case r of
+  HumanAccept -> Nothing
+  HumanIgnore -> Nothing
+  HumanRespond t -> Just (PayloadText t)
+  HumanEdit a -> Just (PayloadAction a)
+
+-- | Build a response from a kind and a payload, refusing a payload that does
+-- not match the kind. The error names the kind.
+mkHumanResponse :: HumanResponseKind -> Maybe HumanPayload -> Either Text HumanResponse
+mkHumanResponse kind payload = case (kind, payload) of
+  (KindAccept, Nothing) -> Right HumanAccept
+  (KindIgnore, Nothing) -> Right HumanIgnore
+  (KindResponse, Just (PayloadText t)) -> Right (HumanRespond t)
+  (KindEdit, Just (PayloadAction a)) -> Right (HumanEdit a)
+  _ -> Left ("payload does not match the human response kind " <> kindName kind)
+  where
+    kindName k = case k of
+      KindAccept -> "accept"
+      KindIgnore -> "ignore"
+      KindResponse -> "response"
+      KindEdit -> "edit"

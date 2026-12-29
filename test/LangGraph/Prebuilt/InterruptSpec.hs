@@ -1,82 +1,55 @@
 {-# LANGUAGE OverloadedStrings #-}
 module LangGraph.Prebuilt.InterruptSpec (spec) where
 
-import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
+import Data.Aeson (Value (String))
+import Data.Aeson.KeyMap qualified as KeyMap
+import Data.Either (isLeft)
 import LangGraph.Prebuilt.Interrupt
-import Data.Aeson (Value (String, Null))
-import Data.List (nub)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
--- | The tests of the human-review interrupt types.
+-- | The tests of the human-review records.
 spec :: Spec
 spec = describe "LangGraph.Prebuilt.Interrupt" $ do
-  describe "ActionRequest" $ do
-    it "carries the name, arguments and description of the action" $ do
-      let args = Null
-          request = ActionRequest {arAction = "send_email", arArgs = args, arDescription = "Sends an email."}
-      arAction request `shouldBe` "send_email"
-      arArgs request `shouldBe` args
-      arDescription request `shouldBe` "Sends an email."
+  let args = KeyMap.fromList [("command", String "ls")]
+      request = ActionRequest {arAction = "run_command", arArgs = args}
 
-    it "compares two requests by their fields" $ do
-      let args = String "{\"recipient\": \"sam@example.com\"}"
-          request = ActionRequest {arAction = "send_email", arArgs = args, arDescription = "Sends an email."}
-          other = request {arDescription = "Something else."}
-      request `shouldBe` request
-      (request == other) `shouldBe` False
+  it "a complete interrupt request round-trips" $ do
+    let config = HumanInterruptConfig True True True True
+        interrupt =
+          HumanInterrupt
+            { hiActionRequest = request
+            , hiConfig = config
+            , hiDescription = Just "Please review"
+            }
+    arAction (hiActionRequest interrupt) `shouldBe` "run_command"
+    arArgs (hiActionRequest interrupt) `shouldBe` args
+    let c = hiConfig interrupt
+    (hicAllowIgnore c, hicAllowRespond c, hicAllowEdit c, hicAllowAccept c)
+      `shouldBe` (True, True, True, True)
+    hiDescription interrupt `shouldBe` Just "Please review"
 
-  describe "HumanInterruptConfig" $ do
-    it "defaults to no restriction of the actions the reviewer may take" $ do
-      let config = HumanInterruptConfig Nothing Nothing Nothing
-      hicAllowAccept config `shouldBe` Nothing
-      hicAllowEdit config `shouldBe` Nothing
-      hicAllowRespond config `shouldBe` Nothing
+  it "the configuration flags are independent" $ do
+    let c = HumanInterruptConfig False True False True
+    (hicAllowIgnore c, hicAllowRespond c, hicAllowEdit c, hicAllowAccept c)
+      `shouldBe` (False, True, False, True)
 
-    it "carries the allow and edit lists and whether the reviewer may respond" $ do
-      let config = HumanInterruptConfig (Just ["a", "b", "c"]) (Just ["a", "b"]) (Just True)
-      hicAllowAccept config `shouldSatisfy` (\l -> l == Just ["a", "b", "c"])
-      hicAllowEdit config `shouldSatisfy` (\l -> l == Just ["a", "b"])
-      hicAllowRespond config `shouldSatisfy` (== Just True)
+  it "an edit response carries an action request" $ do
+    let edit = HumanEdit request
+    humanResponseKind edit `shouldBe` KindEdit
+    humanResponsePayload edit `shouldBe` Just (PayloadAction request)
+    mkHumanResponse KindEdit (Just (PayloadAction request)) `shouldBe` Right edit
 
-  describe "HumanInterrupt" $ do
-    it "carries the action requests and the configuration" $ do
-      let args = Null
-          request = ActionRequest {arAction = "send_email", arArgs = args, arDescription = "Sends an email."}
-          interrupt = HumanInterrupt {hiActionRequest = [request], hiConfig = Nothing}
-      hiActionRequest interrupt `shouldBe` [request]
-      hiConfig interrupt `shouldBe` Nothing
+  it "an accept response with text cannot be built" $ do
+    mkHumanResponse KindAccept (Just (PayloadText "yes")) `shouldSatisfy` isLeft
+    mkHumanResponse KindAccept Nothing `shouldBe` Right HumanAccept
 
-  describe "HumanResponse" $ do
-    it "carries an approval with optional arguments and comment" $ do
-      let response = HiApprove (Just "approved args") (Just "looks good")
-      response `shouldBe` HiApprove (Just "approved args") (Just "looks good")
-      response `shouldSatisfy` isApproval
+  it "a payload that does not match its kind is refused" $ do
+    mkHumanResponse KindIgnore (Just (PayloadText "x")) `shouldSatisfy` isLeft
+    mkHumanResponse KindResponse Nothing `shouldSatisfy` isLeft
+    mkHumanResponse KindResponse (Just (PayloadAction request)) `shouldSatisfy` isLeft
+    mkHumanResponse KindEdit (Just (PayloadText "x")) `shouldSatisfy` isLeft
+    mkHumanResponse KindEdit Nothing `shouldSatisfy` isLeft
 
-    it "carries a rejection with its comment" $ do
-      let response = HiReject (Just "not allowed")
-      response `shouldBe` HiReject (Just "not allowed")
-      response `shouldSatisfy` isRejection
-
-    it "carries a free-form response" $ do
-      let response = HiRespond (String "The weather is sunny.")
-      response `shouldBe` HiRespond (String "The weather is sunny.")
-      response `shouldSatisfy` isFreeForm
-
-  describe "HumanResponse" $ do
-    it "distinguishes the three answers of the reviewer" $ do
-      let responses = [HiApprove Nothing Nothing, HiReject Nothing, HiRespond Null]
-      length (nub responses) `shouldBe` 3
-
--- | Whether a response is an approval.
-isApproval :: HumanResponse -> Bool
-isApproval HiApprove {} = True
-isApproval _ = False
-
--- | Whether a response is a rejection.
-isRejection :: HumanResponse -> Bool
-isRejection HiReject {} = True
-isRejection _ = False
-
--- | Whether a response is a free-form response.
-isFreeForm :: HumanResponse -> Bool
-isFreeForm HiRespond {} = True
-isFreeForm _ = False
+  it "a text response carries its text" $ do
+    humanResponsePayload (HumanRespond "hello") `shouldBe` Just (PayloadText "hello")
+    humanResponsePayload HumanIgnore `shouldBe` Nothing
