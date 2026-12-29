@@ -2,6 +2,7 @@
 module LangGraph.Prebuilt.ToolNodeSpec (spec) where
 
 import Control.Exception (try)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Aeson (Value (..), object, (.=))
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KeyMap
@@ -22,7 +23,8 @@ import LangGraph.Graph.Message
 import LangGraph.Prebuilt.Tool
 import LangGraph.Prebuilt.ToolNode
 import LangGraph.Runtime (defaultRuntime)
-import LangGraph.Types (Command (..), CommandTarget (..), Goto (..))
+import LangGraph.Store.Base (Store (..))
+import LangGraph.Types (Command (..), CommandTarget (..), Goto (..), Runtime (..))
 import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
 -- | A tool that prints @some_val - some_other_val@ under the given name.
@@ -183,7 +185,77 @@ spec = describe "LangGraph.Prebuilt.ToolNode" $ do
     r `shouldSatisfy` isLeftNodeError
     ok <- runToolNode (mkToolNode [mk (Just ParentGraph) "other"]) defaultRuntime (InputMessages [assistant [("a", "tool1")]])
     ok `shouldSatisfy` isList
+  describe "argument injection" $ do
+    let injTool seen =
+          mkTool "inj" "injects" (object ["type" .= String "object"])
+            [ InjectState "state"
+            , InjectStateField "bar" "bar"
+            , InjectStore "store"
+            , InjectRuntime "rt"
+            , InjectCallId "cid"
+            ] $ \ctx a -> do
+              () <- seen (toolContextStore ctx, a)
+              pure (Right (ToolText "ok"))
+        stateValue = object ["bar" .= String "baz", "messages" .= ([] :: [Int])]
+        stubStore = Store {storeBatch = \_ -> pure (Right []), storeSupportsTTL = True, storeTTLConfig = Nothing}
+        modelArgs = object ["state" .= String "lie", "bar" .= String "lie", "store" .= String "lie", "cid" .= String "lie", "rt" .= String "lie", "x" .= (1 :: Int)]
+        stateWith =
+          object
+            [ "bar" .= String "baz"
+            , "messages" .= [messageToValue (assistantWith (ToolMsg.toolCall (Just "call-9") "inj" modelArgs))]
+            ]
+    it "state and store are injected" $ do
+      ref <- newIORef Nothing
+      let n = mkToolNode [injTool (writeIORef ref . Just)]
+      _ <- runToolNode n defaultRuntime {runtimeStore = Just stubStore} (InputMapping stateWith)
+      Just (store, a) <- readIORef ref
+      fmap storeSupportsTTL store `shouldBe` Just True
+      case a of
+        Object o -> do
+          KeyMap.lookup "bar" o `shouldBe` Just (String "baz")
+          KeyMap.lookup "cid" o `shouldBe` Just (String "call-9")
+          KeyMap.lookup "x" o `shouldBe` Just (Number 1)
+          KeyMap.member "store" o `shouldBe` False
+          KeyMap.member "rt" o `shouldBe` False
+          case KeyMap.lookup "state" o of
+            Just (Object st) -> KeyMap.lookup "bar" st `shouldBe` Just (String "baz")
+            other -> fail ("state not injected: " <> show other)
+        _ -> fail "arguments are not an object"
+    it "a missing store is reported" $ do
+      r <- try (runToolNode (mkToolNode [injTool (\_ -> pure ())]) defaultRuntime (InputMapping stateWith))
+      case r of
+        Left (ToolNodeError t) -> t `shouldSatisfy` Text.isInfixOf "Cannot inject store"
+        Right _ -> fail "expected an error"
+    it "overwrites a value the model supplied for an injected parameter" $ do
+      let t = mkTool "inj" "d" (object []) [InjectState "state", InjectCallId "cid"] (\_ _ -> pure (Right (ToolText "")))
+          ctx = ToolContext (Just stateValue) Nothing defaultRuntime "real"
+      injectArguments t ctx modelArgs
+        `shouldBe` Right
+          ( object
+              [ "state" .= stateValue
+              , "cid" .= String "real"
+              , "bar" .= String "lie"
+              , "store" .= String "lie"
+              , "rt" .= String "lie"
+              , "x" .= (1 :: Int)
+              ]
+          )
+    it "removes injected parameters from the input schema" $ do
+      let schema =
+            object
+              [ "type" .= String "object"
+              , "properties" .= object ["a" .= String "x", "state" .= String "y"]
+              , "required" .= [String "a", String "state"]
+              ]
+      toolInputSchema (mkTool "t" "d" schema [InjectState "state"] (\_ _ -> pure (Right (ToolText ""))))
+        `shouldBe` object
+          [ "type" .= String "object"
+          , "properties" .= object ["a" .= String "x"]
+          , "required" .= [String "a"]
+          ]
   where
+    assistantWith c =
+      MessageAI (newAIMessage (emptyBaseMessage (TextContent "")) [c] [] Nothing)
     isMapping o = case o of OutputMapping _ _ -> True; _ -> False
     isList o = case o of OutputList _ -> True; _ -> False
     isLeftNodeError :: Either ToolNodeError ToolNodeOutput -> Bool

@@ -16,8 +16,14 @@
 --
 -- This module holds the execution core: the four input shapes, parallel
 -- execution, matching by name, the tool message shape, commands and the
--- output shape, and the error policies. The argument injection and the routing
--- condition are added by later steps.
+-- output shape, the error policies and the argument injection. The routing
+-- condition is added by a later step.
+--
+-- Injection removes every injected parameter from the model's arguments, then
+-- writes the whole state, a state field or the call identifier under its
+-- parameter name; the store and the runtime are not JSON, so a tool reads them
+-- from its 'ToolContext'. A tool that declares the store fails when the run
+-- has none.
 module LangGraph.Prebuilt.ToolNode
   ( ToolNode (..)
   , mkToolNode
@@ -36,6 +42,7 @@ module LangGraph.Prebuilt.ToolNode
   , combineToolOutputs
   , ToolNodeError (..)
   , ToolFailureException (..)
+  , injectArguments
   , runToolNode
   ) where
 
@@ -66,10 +73,12 @@ import LangGraph.Graph.Message
   , messageToolCalls
   )
 import LangGraph.Prebuilt.Tool
-  ( Tool (..)
+  ( InjectedArg (..)
+  , Tool (..)
   , ToolContext (..)
   , ToolFailure (..)
   , ToolResult (..)
+  , injectedParam
   )
 import LangGraph.Types (Command (..), CommandTarget (..), Runtime (..))
 
@@ -283,7 +292,8 @@ runCall node runtime state call = case find ((== toolCallName call) . toolName) 
             , toolContextRuntime = runtime
             , toolContextCallId = callId
             }
-    outcome <- toolCall tool context (toolCallArgs call)
+    injected <- either (throwIO . ToolNodeError) pure (injectArguments tool context (toolCallArgs call))
+    outcome <- toolCall tool context injected
     case outcome of
       Left failure -> case failureText (toolNodeErrors node) (toolName tool) (toolCallArgs call) failure of
         Just text -> pure [errorMessage callId (toolName tool) text]
@@ -297,6 +307,36 @@ runCall node runtime state call = case find ((== toolCallName call) . toolName) 
   where
     key = toolNodeMessagesKey node
     callId = fromMaybe "" (toolCallId call)
+
+-- | Fill in the injected arguments of a tool. The injected parameters are first
+-- removed from the model's arguments, so a model-supplied value never survives;
+-- then the whole state, a state field and the call identifier are written under
+-- their parameter names. The store and the runtime are checked but left to the
+-- 'ToolContext'. A missing state, state field or store is an error text.
+injectArguments :: Tool -> ToolContext -> Value -> Either Text Value
+injectArguments tool context args = case toolInjectedArgs tool of
+  [] -> Right args
+  injected -> do
+    inserts <- traverse fill injected
+    let base = case args of
+          Object o -> foldr (KeyMap.delete . Key.fromText . injectedParam) o injected
+          _ -> KeyMap.empty
+    Right (Object (foldr (\(k, v) -> KeyMap.insert (Key.fromText k) v) base (concat inserts)))
+  where
+    name = toolName tool
+    fill arg = case arg of
+      InjectState p -> case toolContextState context of
+        Just state -> Right [(p, state)]
+        Nothing -> Left ("Cannot inject state into tool '" <> name <> "': the input has no state.")
+      InjectStateField p field -> case toolContextState context of
+        Just (Object o) | Just v <- KeyMap.lookup (Key.fromText field) o -> Right [(p, v)]
+        _ -> Left ("Cannot inject state field '" <> field <> "' into tool '" <> name <> "': the state has no such field.")
+      InjectStore _
+        | isNothing (toolContextStore context) ->
+            Left ("Cannot inject store into tool '" <> name <> "': no store is configured for the run.")
+        | otherwise -> Right []
+      InjectRuntime _ -> Right []
+      InjectCallId p -> Right [(p, String (toolContextCallId context))]
 
 -- | The content of the unknown tool message: the requested name, then the
 -- available names in registration order.
