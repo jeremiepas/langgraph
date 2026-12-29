@@ -9,7 +9,7 @@
 -- valid call gives a tool message with the validated arguments, an invalid
 -- call an error tool message with the validator's text. Results follow call
 -- order; an unknown tool name or a last message that is not an assistant
--- message is refused.
+-- message is refused; each refusal is prefixed with the node name.
 module LangGraph.Prebuilt.Validation
   ( Validator (..)
   , ValidationOptions (..)
@@ -96,21 +96,22 @@ validationNode
   -> ToolNodeInput
   -> IO ToolNodeOutput
 validationNode options validators input = do
-  (shape, calls) <- either (throwIO . ValidationError) pure (readInput (validationMessagesKey options) input)
+  (shape, calls) <- either refuse pure (readInput (validationMessagesKey options) input)
   results <- mapConcurrently validateCall calls
   pure $ case shape of
     ShapeList -> OutputList (map ToolOutputMessage results)
     ShapeMapping -> OutputMapping (validationMessagesKey options) results
   where
+    -- Every refusal reports the name of the node that raised it.
+    refuse :: Text -> IO a
+    refuse message = throwIO (ValidationError ("[" <> validationNodeName options <> "] " <> message))
     validateCall call = do
       validator <- case find ((== toolCallName call) . fst) validators of
         Just (_, v) -> pure v
         Nothing ->
-          throwIO
-            ( ValidationError
-                ( "No validator found for tool '" <> toolCallName call <> "'. Available validators: ["
-                    <> Text.intercalate ", " (map fst validators) <> "]."
-                )
+          refuse
+            ( "No validator found for tool '" <> toolCallName call <> "'. Available validators: ["
+                <> Text.intercalate ", " (map fst validators) <> "]."
             )
       outcome <- runValidator validator (toolCallArgs call)
       pure $ case outcome of

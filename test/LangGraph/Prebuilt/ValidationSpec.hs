@@ -96,6 +96,12 @@ spec = describe "LangGraph.Prebuilt.Validation" $ do
     case r of
       Left (ValidationError t) -> t `shouldSatisfy` Text.isInfixOf "No tool calls found"
       Right _ -> fail "expected an error"
+  it "a custom node name is reported" $ do
+    let opts = defaultValidationOptions {validationNodeName = "checker"}
+    r <- try (validationNode opts validators (InputMessages [assistantCalling "Ghost" [("x", 1)]]))
+    case r of
+      Left (ValidationError t) -> t `shouldSatisfy` Text.isInfixOf "[checker]"
+      Right _ -> fail "expected an error"
   it "a custom error formatter is used" $ do
     let opts = defaultValidationOptions {validationFormatError = \e _ -> "custom: " <> e}
     out <- validationNode opts validators (InputMessages [assistant [("c", 1)]])
