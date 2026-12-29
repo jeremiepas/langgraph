@@ -1,4 +1,4 @@
-# Toolchain of a2a-langgraph. Every build, test and release step runs through `devenv shell`, locally and
+# Toolchain of langgraph. Every build, test and release step runs through `devenv shell`, locally and
 # in GitHub Actions, so the compiler and cabal are the same everywhere and nothing is installed by hand.
 #
 #   devenv shell -- lib-build     build the library and its tests, warnings are errors
@@ -57,6 +57,6 @@ in
   };
 
   enterShell = ''
-    echo "a2a-langgraph: ghc $(ghc --numeric-version), cabal $(cabal --numeric-version)"
+    echo "langgraph: ghc $(ghc --numeric-version), cabal $(cabal --numeric-version)"
   '';
 }

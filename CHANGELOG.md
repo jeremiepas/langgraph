@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to `a2a-langgraph` are listed here. Versions follow the
+All notable changes to `langgraph` are listed here. Versions follow the
 [Package Versioning Policy](https://pvp.haskell.org): `A.B.C.D`, where `A.B` changes when the API
 breaks, `C` when something is added and `D` for a fix.
 
@@ -8,6 +8,10 @@ breaks, `C` when something is added and `D` for a fix.
 
 ## 0.1.2.0 — 2026-12-29
 
+- The package is renamed from `a2a-langgraph` to `langgraph`, and its repository is now
+  <https://github.com/jeremiepas/langgraph>. A project that depends on it changes the name in its
+  `build-depends`; the modules are the same.
+- The reference documentation moves from `README.md` to one page per layer under `docs/`.
 - Add the task planner, the superstep loop, interrupts, replay and the state operations (`LangGraph.Pregel.*`).
 - Pause the step of the runner when a task fails with an empty `GraphInterrupt`, as a breakpoint inside a subgraph does.
 - Add the stream modes and the stream transformers (`LangGraph.Stream.*`, `LangGraph.Prebuilt.ToolCall`).

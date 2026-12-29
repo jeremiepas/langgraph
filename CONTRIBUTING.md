@@ -1,4 +1,4 @@
-# Contributing to a2a-langgraph
+# Contributing to langgraph
 
 Thank you for taking the time to help.
 

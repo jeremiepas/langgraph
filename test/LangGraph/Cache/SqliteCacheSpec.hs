@@ -40,7 +40,7 @@ withTempDatabasePath = bracket create remove
   where
     create = do
       directory <- getTemporaryDirectory
-      (path, handle) <- openTempFile directory "a2a-langgraph-sqlite-cache.db"
+      (path, handle) <- openTempFile directory "langgraph-sqlite-cache.db"
       hClose handle
       removeFile path
       pure path
