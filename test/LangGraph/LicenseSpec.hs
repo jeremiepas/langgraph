@@ -5,7 +5,7 @@ import Test.Hspec (Spec, describe, it, shouldContain)
 
 -- | The tests that the serializer and cache modules and the license keep the LangGraph notice.
 spec :: Spec
-spec = describe "a2a-langgraph copyright notices" $ do
+spec = describe "langgraph copyright notices" $ do
   forM_ portedModules $ \path ->
     it (path <> " carries the LangGraph notice in its header") $ do
       header <- headerOf path

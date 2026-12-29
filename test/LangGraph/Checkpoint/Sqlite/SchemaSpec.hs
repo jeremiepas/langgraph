@@ -372,7 +372,7 @@ tempDbPath :: IO FilePath
 tempDbPath = do
   now <- getCurrentTime
   dir <- Directory.getTemporaryDirectory
-  pure $ dir </> ("a2a-langgraph-checkpoint-sqlite-" <> show now <> ".db")
+  pure $ dir </> ("langgraph-checkpoint-sqlite-" <> show now <> ".db")
 
 -- | Remove the database and its write-ahead-logging siblings.
 removeDb :: FilePath -> IO ()

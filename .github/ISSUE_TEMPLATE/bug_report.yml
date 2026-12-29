@@ -18,7 +18,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: Version of a2a-langgraph
+      label: Version of langgraph
       placeholder: 0.1.0.0
     validations:
       required: true

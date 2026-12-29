@@ -1,5 +1,5 @@
 cabal-version:      3.0
-name:               a2a-langgraph
+name:               langgraph
 -- Package Versioning Policy (https://pvp.haskell.org): A.B.C.D. A.B changes when the API breaks,
 -- C when something is added, D for a fix. The released version equals the tag without its `v`.
 version:            0.1.2.0
@@ -7,9 +7,9 @@ synopsis:           A port of the LangGraph agent graph engine, with agents serv
 description:
   A port of the LangGraph agent graph engine, with agents served over A2A.
   .
-  See the README at <https://github.com/jeremiepas/a2a-langgraph#readme> for an introduction.
-homepage:           https://github.com/jeremiepas/a2a-langgraph
-bug-reports:        https://github.com/jeremiepas/a2a-langgraph/issues
+  See the README at <https://github.com/jeremiepas/langgraph#readme> for an introduction.
+homepage:           https://github.com/jeremiepas/langgraph
+bug-reports:        https://github.com/jeremiepas/langgraph/issues
 license:            MIT
 license-file:       LICENSE
 author:             jeremie de pas
@@ -20,10 +20,11 @@ build-type:         Simple
 tested-with:        GHC ==9.8.4 || ==9.10.3 || ==9.12.2
 extra-doc-files:    README.md
                     CHANGELOG.md
+                    docs/*.md
 
 source-repository head
   type:     git
-  location: https://github.com/jeremiepas/a2a-langgraph.git
+  location: https://github.com/jeremiepas/langgraph.git
 
 common shared
   default-language:   GHC2021
@@ -487,7 +488,7 @@ test-suite spec
                   , LangChain.Core.Runnables.TestSupport
   ghc-options:      -threaded
   build-depends:    base
-                  , a2a-langgraph
+                  , langgraph
                   , QuickCheck >=2.14 && <3
                   , aeson >=2.2 && <2.4
                   , async >=2.2 && <2.3

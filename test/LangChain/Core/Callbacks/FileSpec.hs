@@ -45,7 +45,7 @@ spec :: Spec
 spec = describe "LangChain.Core.Callbacks.File" $ do
   describe "fileHandler" $ do
     it "appends the entering and finished lines in order in append mode" $
-      withSystemTempDirectory "a2a-langgraph-file-spec" $ \directory -> do
+      withSystemTempDirectory "langgraph-file-spec" $ \directory -> do
         let path = directory ++ "/output.txt"
         TextIO.writeFile path ("earlier line\n" :: Text)
         handler <- fileHandler path AppendMode Nothing
@@ -61,7 +61,7 @@ spec = describe "LangChain.Core.Callbacks.File" $ do
                      ]
 
     it "raises FileNotOpen when a text event arrives after close" $
-      withSystemTempDirectory "a2a-langgraph-file-spec" $ \directory -> do
+      withSystemTempDirectory "langgraph-file-spec" $ \directory -> do
         let path = directory ++ "/output.txt"
         handler <- fileHandler path AppendMode Nothing
         fileHandlerClose handler
@@ -71,7 +71,7 @@ spec = describe "LangChain.Core.Callbacks.File" $ do
 
   describe "withFileHandler" $ do
     it "closes the file when its body returns" $
-      withSystemTempDirectory "a2a-langgraph-file-spec" $ \directory -> do
+      withSystemTempDirectory "langgraph-file-spec" $ \directory -> do
         let path = directory ++ "/output.txt"
         captured <- newIORef Nothing
         withFileHandler path AppendMode Nothing $ \handler -> do
@@ -81,7 +81,7 @@ spec = describe "LangChain.Core.Callbacks.File" $ do
         closed `shouldBe` True
 
     it "closes the file when its body raises" $
-      withSystemTempDirectory "a2a-langgraph-file-spec" $ \directory -> do
+      withSystemTempDirectory "langgraph-file-spec" $ \directory -> do
         let path = directory ++ "/output.txt"
         captured <- newIORef Nothing
         result <-
