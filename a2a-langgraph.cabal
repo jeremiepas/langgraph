@@ -397,6 +397,7 @@ test-suite spec
                   , LangGraph.Prebuilt.InterruptSpec
                   , LangGraph.Prebuilt.ToolNodeSpec
                   , LangGraph.Prebuilt.ToolSpec
+                  , LangGraph.Prebuilt.ValidationSpec
                   , LangGraph.Retry.RetrySpec
                   , LangGraph.RuntimeSpec
                   , LangGraph.Store.BaseStoreSpec
