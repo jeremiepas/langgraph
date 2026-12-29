@@ -14,5 +14,298 @@
 -- routes to @tools@ when the last message is an assistant message with tool
 -- calls and to @__end__@ otherwise.
 --
--- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
-module LangGraph.Prebuilt.ToolNode () where
+-- This module holds the execution core: the four input shapes, parallel
+-- execution, matching by name, the tool message shape, commands and the
+-- output shape. The error policies, the argument injection and the routing
+-- condition are added by later steps.
+module LangGraph.Prebuilt.ToolNode
+  ( ToolNode (..)
+  , mkToolNode
+  , defaultMessagesKey
+  , ToolNodeInput (..)
+  , InputShape (..)
+  , ParsedInput (..)
+  , parseToolNodeInput
+  , ToolOutput (..)
+  , ToolNodeUpdate (..)
+  , ToolNodeOutput (..)
+  , combineToolOutputs
+  , ToolNodeError (..)
+  , ToolFailureException (..)
+  , runToolNode
+  ) where
+
+import Control.Concurrent.Async (mapConcurrently)
+import Control.Exception (Exception, throwIO)
+import Data.Aeson (Value (..))
+import Data.Aeson qualified as Aeson
+import Data.Aeson.Key qualified as Key
+import Data.Aeson.KeyMap qualified as KeyMap
+import Data.ByteString.Lazy qualified as LBS
+import Data.Foldable (toList)
+import Data.List (find)
+import Data.Maybe (fromMaybe, isNothing)
+import Data.Text (Text)
+import Data.Text qualified as Text
+import Data.Text.Encoding qualified as TextEncoding
+import Data.Vector qualified as V
+import LangChain.Core.Messages (messageFromValue, messageToValue)
+import LangChain.Core.Messages.Base (Content (..), baseMessageName, emptyBaseMessage, setMessageName)
+import LangChain.Core.Messages.Tool (ToolMessage (..))
+import LangGraph.Graph.Message
+  ( Message (..)
+  , MessageStatus (..)
+  , Role (..)
+  , ToolCall (..)
+  , messageRole
+  , messageToolCallId
+  , messageToolCalls
+  )
+import LangGraph.Prebuilt.Tool
+  ( Tool (..)
+  , ToolContext (..)
+  , ToolFailure (..)
+  , ToolResult (..)
+  )
+import LangGraph.Types (Command (..), CommandTarget (..), Runtime (..))
+
+-- | A tool node: the tools it can call, in registration order, and the key
+-- under which it reads and writes the messages.
+data ToolNode = ToolNode
+  { -- | The tools, in registration order.
+    toolNodeTools :: [Tool]
+  , -- | The key of the messages in a mapping input and output.
+    toolNodeMessagesKey :: Text
+  }
+
+-- | The default messages key, @messages@.
+defaultMessagesKey :: Text
+defaultMessagesKey = "messages"
+
+-- | Build a tool node over a list of tools with the default messages key.
+mkToolNode :: [Tool] -> ToolNode
+mkToolNode tools = ToolNode {toolNodeTools = tools, toolNodeMessagesKey = defaultMessagesKey}
+
+-- | The four input shapes of a tool node.
+data ToolNodeInput
+  = -- | A list of messages.
+    InputMessages [Message]
+  | -- | A mapping: a JSON object holding the messages under the messages key.
+    InputMapping Value
+  | -- | The graph state record, given as its JSON object.
+    InputState Value
+  | -- | A list of tool calls given directly.
+    InputToolCalls [ToolCall]
+
+-- | Whether the output is a list or a mapping under the messages key.
+data InputShape
+  = -- | The output is a list.
+    ShapeList
+  | -- | The output is a mapping under the messages key.
+    ShapeMapping
+  deriving (Eq, Show)
+
+-- | An input read by the node.
+data ParsedInput = ParsedInput
+  { -- | The shape the output must take.
+    parsedShape :: InputShape
+  , -- | The tool calls to run, in call order.
+    parsedToolCalls :: [ToolCall]
+  , -- | The state handed to injected arguments, when the input has one.
+    parsedState :: Maybe Value
+  }
+  deriving (Eq, Show)
+
+-- | An error of the tool node on its input or on a command.
+newtype ToolNodeError = ToolNodeError Text
+  deriving (Eq)
+
+instance Show ToolNodeError where
+  show (ToolNodeError message) = Text.unpack message
+
+instance Exception ToolNodeError
+
+-- | A tool failure that the error policy did not catch: the tool name, then
+-- the failure.
+data ToolFailureException = ToolFailureException Text ToolFailure
+  deriving (Eq, Show)
+
+instance Exception ToolFailureException
+
+-- | Read the input of the node into its output shape, its tool calls and its
+-- state. The tool calls are those of the last assistant message. Input that
+-- holds no message, or no assistant message, is an error saying so.
+parseToolNodeInput :: Text -> ToolNodeInput -> Either Text ParsedInput
+parseToolNodeInput key input = case input of
+  InputToolCalls calls -> Right (ParsedInput ShapeMapping calls Nothing)
+  InputMessages messages -> do
+    calls <- callsOf messages
+    Right (ParsedInput ShapeList calls (Just (Array (V.fromList (map messageToValue messages)))))
+  InputMapping value -> fromObject value
+  InputState value -> fromObject value
+  where
+    fromObject value = case value of
+      Object object
+        | Just (Array items) <- KeyMap.lookup (Key.fromText key) object -> do
+            messages <- traverse decode (toList items)
+            calls <- callsOf messages
+            Right (ParsedInput ShapeMapping calls (Just value))
+      _ -> Left "No message found in input"
+    decode item = maybe (Left "Invalid message found in input") Right (messageFromValue item)
+    callsOf [] = Left "No message found in input"
+    callsOf messages =
+      case find ((== Assistant) . messageRole) (reverse messages) of
+        Nothing -> Left "No AIMessage found in input"
+        Just ai -> Right (messageToolCalls ai)
+
+-- | One result of a tool node: a tool message or a command.
+data ToolOutput
+  = -- | A tool message.
+    ToolOutputMessage Message
+  | -- | A command returned by a tool.
+    ToolOutputCommand Command
+  deriving (Eq, Show)
+
+-- | One update of a mapping output that holds commands.
+data ToolNodeUpdate
+  = -- | A command, left as it is.
+    UpdateCommand Command
+  | -- | A tool message wrapped in a mapping under the messages key.
+    UpdateMessage Text Message
+  deriving (Eq, Show)
+
+-- | The output of a tool node; its shape follows the input shape.
+data ToolNodeOutput
+  = -- | The results of a list input, in call order.
+    OutputList [ToolOutput]
+  | -- | The tool messages of a mapping input under the messages key.
+    OutputMapping Text [Message]
+  | -- | A mapping input whose results include a command: a command stays a
+    --   command and a message is wrapped under the messages key.
+    OutputUpdates [ToolNodeUpdate]
+  deriving (Eq, Show)
+
+-- | Combine the results of the calls into the output of the input shape. A
+-- list input gives a list; a mapping input gives a mapping under the messages
+-- key, or a list of updates when a result is a command.
+combineToolOutputs :: InputShape -> Text -> [ToolOutput] -> ToolNodeOutput
+combineToolOutputs shape key outputs = case shape of
+  ShapeList -> OutputList outputs
+  ShapeMapping
+    | any isCommand outputs -> OutputUpdates (map wrap outputs)
+    | otherwise -> OutputMapping key [m | ToolOutputMessage m <- outputs]
+  where
+    isCommand (ToolOutputCommand _) = True
+    isCommand _ = False
+    wrap (ToolOutputCommand c) = UpdateCommand c
+    wrap (ToolOutputMessage m) = UpdateMessage key m
+
+-- | Run the tool calls of the input in parallel and return one result per
+-- call in call order. A call is matched to its tool by name. An unknown tool
+-- gives an error tool message; invalid arguments give an error tool message;
+-- a tool that raises propagates as a 'ToolFailureException'.
+runToolNode :: ToolNode -> Runtime -> ToolNodeInput -> IO ToolNodeOutput
+runToolNode node runtime input = do
+  parsed <- either (throwIO . ToolNodeError) pure (parseToolNodeInput key input)
+  results <- mapConcurrently (runCall node runtime (parsedState parsed)) (parsedToolCalls parsed)
+  pure (combineToolOutputs (parsedShape parsed) key (concat results))
+  where
+    key = toolNodeMessagesKey node
+
+-- | Run one call.
+runCall :: ToolNode -> Runtime -> Maybe Value -> ToolCall -> IO [ToolOutput]
+runCall node runtime state call = case find ((== toolCallName call) . toolName) (toolNodeTools node) of
+  Nothing ->
+    pure [errorMessage callId (toolCallName call) (unknownToolText (toolCallName call) (map toolName (toolNodeTools node)))]
+  Just tool -> do
+    let context =
+          ToolContext
+            { toolContextState = state
+            , toolContextStore = runtimeStore runtime
+            , toolContextRuntime = runtime
+            , toolContextCallId = callId
+            }
+    outcome <- toolCall tool context (toolCallArgs call)
+    case outcome of
+      Left (ToolInvalidArguments err) ->
+        pure [errorMessage callId (toolName tool) (invalidArgumentsText (toolName tool) (toolCallArgs call) err)]
+      Left failure -> throwIO (ToolFailureException (toolName tool) failure)
+      Right result -> case result of
+        ToolText text -> pure [successMessage callId (toolName tool) text]
+        ToolJson (String text) -> pure [successMessage callId (toolName tool) text]
+        ToolJson value -> pure [successMessage callId (toolName tool) (encodeText value)]
+        ToolCommand command -> (: []) <$> commandOutput key callId (toolName tool) command
+        ToolCommands commands -> traverse (commandOutput key callId (toolName tool)) commands
+  where
+    key = toolNodeMessagesKey node
+    callId = fromMaybe "" (toolCallId call)
+
+-- | The content of the unknown tool message.
+unknownToolText :: Text -> [Text] -> Text
+unknownToolText name available =
+  "Error: " <> name <> " is not a valid tool, try one of [" <> Text.intercalate ", " available <> "]."
+
+-- | The content of the invalid arguments message.
+invalidArgumentsText :: Text -> Value -> Text -> Text
+invalidArgumentsText name args err =
+  "Error invoking tool '" <> name <> "' with kwargs " <> encodeText args
+    <> " with error:\n " <> err <> "\n Please fix the error and try again."
+
+-- | Encode a JSON value as compact text.
+encodeText :: Value -> Text
+encodeText = TextEncoding.decodeUtf8 . LBS.toStrict . Aeson.encode
+
+-- | A tool message with a given status.
+toolMessage :: MessageStatus -> Text -> Text -> Text -> ToolOutput
+toolMessage status callId name text =
+  ToolOutputMessage
+    ( MessageTool
+        ToolMessage
+          { toolMessageBase = setMessageName (Just name) (emptyBaseMessage (TextContent text))
+          , toolMessageCallId = callId
+          , toolMessageArtifact = Nothing
+          , toolMessageStatus = status
+          }
+    )
+
+-- | A successful tool message: call identifier, tool name, content.
+successMessage :: Text -> Text -> Text -> ToolOutput
+successMessage = toolMessage MessageSuccess
+
+-- | An error tool message: call identifier, tool name, content.
+errorMessage :: Text -> Text -> Text -> ToolOutput
+errorMessage = toolMessage MessageStatusError
+
+-- | Validate a command returned by a tool. A command for the current graph
+-- that updates messages must carry exactly one tool message for the call; the
+-- name of that message defaults to the tool name. A command for the parent
+-- graph is left as it is.
+commandOutput :: Text -> Text -> Text -> Command -> IO ToolOutput
+commandOutput key callId name command
+  | commandGraph command == Just ParentGraph = pure (ToolOutputCommand command)
+  | otherwise = case commandUpdate command of
+      Just (Object update)
+        | Just (Array items) <- KeyMap.lookup (Key.fromText key) update -> do
+            messages <- either (throwIO . ToolNodeError) pure (traverse decode (toList items))
+            let matching = [m | m <- messages, messageToolCallId m == Just callId]
+            if length matching /= 1
+              then throwIO (ToolNodeError (missingText key callId))
+              else
+                pure
+                  ( ToolOutputCommand
+                      command
+                        { commandUpdate =
+                            Just (Object (KeyMap.insert (Key.fromText key) (Array (V.fromList (map (messageToValue . named callId) messages))) update))
+                        }
+                  )
+      _ -> throwIO (ToolNodeError (missingText key callId))
+  where
+    decode item = maybe (Left "Invalid message found in command update") Right (messageFromValue item)
+    named cid message = case message of
+      MessageTool tm
+        | toolMessageCallId tm == cid
+        , isNothing (baseMessageName (toolMessageBase tm)) ->
+            MessageTool tm {toolMessageBase = setMessageName (Just name) (toolMessageBase tm)}
+      _ -> message
+    missingText k cid =
+      "Expected exactly one ToolMessage for tool call '" <> cid <> "' in Command.update under '" <> k <> "'."
