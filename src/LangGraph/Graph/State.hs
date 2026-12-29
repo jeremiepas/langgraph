@@ -63,6 +63,20 @@ module LangGraph.Graph.State
   -- ^ Read the plain edges in insertion order.
   , graphJoins
   -- ^ Read the joins in insertion order.
+  , RouteKey
+  -- ^ A key returned by a routing function.
+  , PathMap (..)
+  -- ^ The translation from route keys to node names.
+  , BranchSpec (..)
+  -- ^ A conditional edge: a name, a routing function and an optional path map.
+  , runBranch
+  -- ^ Run a branch on a state and translate its route keys to targets.
+  , addConditionalEdges
+  -- ^ Add a conditional edge from a source node.
+  , graphBranches
+  -- ^ Read the branches as (source, branch) pairs in insertion order.
+  , checkBranchTargets
+  -- ^ Refuse a branch whose path map names an unknown target.
   ) where
 
 import Data.Aeson (Value)
@@ -105,6 +119,26 @@ data StateGraph s u c = StateGraph
   , sgDefaults :: NodeDefaults
   , sgEdges :: [(Text, Text)]
   , sgJoins :: [([Text], Text)]
+  , sgBranches :: [(Text, BranchSpec s)]
+  }
+
+-- | A key returned by a routing function.
+type RouteKey = Text
+
+-- | The translation from route keys to node names or @__end__@, in order.
+newtype PathMap = PathMap [(RouteKey, Text)]
+  deriving stock (Eq, Show)
+
+-- | A conditional edge: its name, the routing function (one key or a list of
+--   keys) and an optional path map. Without a path map a key is itself a
+--   node name or @__end__@.
+data BranchSpec s = BranchSpec
+  { -- | The branch name, unique on its source.
+    branchName :: Text
+  , -- | The routing function, returning the route keys.
+    branchRoute :: s -> IO [RouteKey]
+  , -- | The optional path map.
+    branchPathMap :: Maybe PathMap
   }
 
 -- | A refused builder call or compile; each error names the node.
@@ -125,6 +159,12 @@ data StateGraphError
     EdgeToStart
   | -- | A join was given no source.
     JoinWithoutSource
+  | -- | A branch with this name already leaves this source (branch, source).
+    DuplicateBranch Text Text
+  | -- | A route key has no entry in the path map.
+    UnknownRouteKey Text
+  | -- | A path map names an unknown target (source, branch, target).
+    UnknownBranchTarget Text Text Text
   deriving stock (Eq)
 
 -- | Show the message of a builder error, naming the node and the reason.
@@ -138,6 +178,13 @@ instance Show StateGraphError where
   show EdgeFromEnd = "Edge cannot start at `__end__`."
   show EdgeToStart = "Edge cannot end at `__start__`."
   show JoinWithoutSource = "A join needs at least one source."
+  show (DuplicateBranch b s) =
+    "Branch with name `" ++ Text.unpack b ++ "` already exists for node `" ++ Text.unpack s ++ "`."
+  show (UnknownRouteKey k) = "Route key `" ++ Text.unpack k ++ "` is not in the path map."
+  show (UnknownBranchTarget s b t) =
+    "At '" ++ Text.unpack s ++ "' node, branch `" ++ Text.unpack b ++ "` maps to unknown target `"
+      ++ Text.unpack t
+      ++ "`."
 
 -- | The reserved name of the entry node.
 startNode :: Text
@@ -161,7 +208,7 @@ deferredNode = StateNode Nothing Nothing Nothing Nothing
 
 -- | Create a builder from a schema: no node and no default policy.
 newStateGraph :: GraphSchema s u c -> StateGraph s u c
-newStateGraph schema = StateGraph schema [] noDefaults [] []
+newStateGraph schema = StateGraph schema [] noDefaults [] [] []
 
 -- | Set the builder defaults; they are applied to every node that leaves a
 --   policy unset when the graph is compiled.
@@ -262,6 +309,49 @@ graphEdges = sgEdges
 -- | Read the joins as (sources, target) pairs in insertion order.
 graphJoins :: StateGraph s u c -> [([Text], Text)]
 graphJoins = sgJoins
+
+-- | Run a branch on a state: call the routing function and translate every
+--   key through the path map, or keep it as is without a path map. A key
+--   missing from the path map is an error.
+runBranch :: BranchSpec s -> s -> IO (Either StateGraphError [Text])
+runBranch b st = mapM one <$> branchRoute b st
+  where
+    one k = case branchPathMap b of
+      Nothing -> Right k
+      Just (PathMap m) -> maybe (Left (UnknownRouteKey k)) Right (lookup k m)
+
+-- | Add a conditional edge from a source node (or @__start__@). The branch
+--   name must be unique on its source; the targets of a path map are checked
+--   at compile with 'checkBranchTargets'.
+addConditionalEdges :: Text -> BranchSpec s -> StateGraph s u c -> Either StateGraphError (StateGraph s u c)
+addConditionalEdges source b g = do
+  if source == endNode then Left EdgeFromEnd else Right ()
+  if source == startNode || isJust (lookup source (sgNodes g)) then Right () else Left (UnknownNode source)
+  if any (\(s, x) -> s == source && branchName x == branchName b) (sgBranches g)
+    then Left (DuplicateBranch (branchName b) source)
+    else Right ()
+  pure g {sgBranches = sgBranches g ++ [(source, b)]}
+
+-- | Read the branches as (source, branch) pairs in insertion order.
+graphBranches :: StateGraph s u c -> [(Text, BranchSpec s)]
+graphBranches = sgBranches
+
+-- | Refuse a branch whose path map names a target that is neither a
+--   registered node nor @__end__@, naming the source, branch and target.
+--   Compile runs this check.
+checkBranchTargets :: StateGraph s u c -> Either StateGraphError ()
+checkBranchTargets g = mapM_ check (sgBranches g)
+  where
+    check (src, b) = case branchPathMap b of
+      Nothing -> Right ()
+      Just (PathMap m) ->
+        mapM_
+          ( \(_, t) ->
+              if t == endNode || isJust (lookup t (sgNodes g))
+                then Right ()
+                else Left (UnknownBranchTarget src (branchName b) t)
+          )
+          m
 
 -- | Refuse a builder with a node that still has no body, naming the first.
 --   Compile runs this check.

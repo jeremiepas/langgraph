@@ -84,5 +84,33 @@ spec = describe "LangGraph.Graph.State" $ do
         g = ok (addEdge "agent" "r" (ok (addEdge "agent" "l" g1)))
     graphEdges g `shouldBe` [("agent", "l"), ("agent", "r")]
     graphJoins g `shouldBe` []
+  it "a path map translates route keys" $ do
+    let pm = PathMap [("tools", "tools"), ("__end__", "__end__")]
+        b = BranchSpec "route" (\_ -> pure ["tools"]) (Just pm)
+        g = ok (addConditionalEdges "agent" b withAgent)
+    map fst (graphBranches g) `shouldBe` ["agent"]
+    runBranch b () >>= (`shouldBe` Right ["tools"])
+    runBranch b {branchPathMap = Just (PathMap [])} () >>= (`shouldBe` Left (UnknownRouteKey "tools"))
+  it "a list of route keys schedules several targets" $ do
+    let b = BranchSpec "route" (\_ -> pure ["left", "right"]) Nothing
+    runBranch b () >>= (`shouldBe` Right ["left", "right"])
+    let pm = PathMap [("l", "left"), ("r", "right")]
+    runBranch b {branchRoute = \_ -> pure ["r", "l"], branchPathMap = Just pm} ()
+      >>= (`shouldBe` Right ["right", "left"])
+  it "duplicate branch names on one source are refused" $ do
+    let b = BranchSpec "route" (\_ -> pure []) Nothing
+        g = ok (addConditionalEdges "agent" b withAgent)
+    e <- failure (addConditionalEdges "agent" b g)
+    e `shouldBe` DuplicateBranch "route" "agent"
+    show e `shouldBe` "Branch with name `route` already exists for node `agent`."
+    e2 <- failure (addConditionalEdges "ghost" b withAgent)
+    e2 `shouldBe` UnknownNode "ghost"
+  it "an unknown mapped target is refused at compile" $ do
+    let b = BranchSpec "pick" (\_ -> pure ["yes"]) (Just (PathMap [("yes", "ghost")]))
+        g0 = ok (addNode "router" (stateNode body) (newStateGraph schema))
+        g = ok (addConditionalEdges "router" b g0)
+    checkBranchTargets g `shouldBe` Left (UnknownBranchTarget "router" "pick" "ghost")
+    let okB = b {branchPathMap = Just (PathMap [("yes", "__end__")])}
+    checkBranchTargets (ok (addConditionalEdges "router" okB g0)) `shouldBe` Right ()
   where
     ok' = either (error . show) id
