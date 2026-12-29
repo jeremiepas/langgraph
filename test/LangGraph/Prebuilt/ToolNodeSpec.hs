@@ -185,6 +185,24 @@ spec = describe "LangGraph.Prebuilt.ToolNode" $ do
     r `shouldSatisfy` isLeftNodeError
     ok <- runToolNode (mkToolNode [mk (Just ParentGraph) "other"]) defaultRuntime (InputMessages [assistant [("a", "tool1")]])
     ok `shouldSatisfy` isList
+  describe "toolsCondition" $ do
+    let withKey k ms = object [Key.fromText k .= map messageToValue ms]
+        plain = MessageAI (newAIMessage (emptyBaseMessage (TextContent "hi")) [] [] Nothing)
+    it "an assistant message with tool calls routes to tools" $ do
+      toolsCondition "messages" (InputMessages [assistant [("a", "tool1")]]) `shouldBe` Right "tools"
+      toolsCondition "messages" (InputMapping (withKey "messages" [toolMsg "z", assistant [("a", "tool1")]]))
+        `shouldBe` Right "tools"
+      toolsCondition "messages" (InputState (withKey "messages" [assistant [("a", "tool1")]])) `shouldBe` Right "tools"
+      toolsCondition "history" (InputMapping (withKey "history" [assistant [("a", "tool1")]])) `shouldBe` Right "tools"
+    it "a plain answer ends the run" $ do
+      toolsCondition "messages" (InputMessages [plain]) `shouldBe` Right "__end__"
+      toolsCondition "messages" (InputMessages [assistant [("a", "tool1")], toolMsg "a"]) `shouldBe` Right "__end__"
+      toolsCondition "messages" (InputMapping (withKey "messages" [plain])) `shouldBe` Right "__end__"
+    it "an empty state is refused" $ do
+      toolsCondition "messages" (InputMessages []) `shouldSatisfy` isLeftText
+      toolsCondition "messages" (InputMapping (withKey "messages" [])) `shouldSatisfy` isLeftText
+      toolsCondition "messages" (InputMapping (object [])) `shouldSatisfy` isLeftText
+      toolsCondition "messages" (InputMessages []) `shouldBe` Left "No messages found in input state to tool_edge: the state holds no messages"
   describe "argument injection" $ do
     let injTool seen =
           mkTool "inj" "injects" (object ["type" .= String "object"])
@@ -258,7 +276,9 @@ spec = describe "LangGraph.Prebuilt.ToolNode" $ do
       MessageAI (newAIMessage (emptyBaseMessage (TextContent "")) [c] [] Nothing)
     isMapping o = case o of OutputMapping _ _ -> True; _ -> False
     isList o = case o of OutputList _ -> True; _ -> False
-    isLeftNodeError :: Either ToolNodeError ToolNodeOutput -> Bool
+    isLeftText :: Either Text Text -> Bool
+    isLeftText = either (const True) (const False)
+    isLeftNodeError ::Either ToolNodeError ToolNodeOutput -> Bool
     isLeftNodeError = either (const True) (const False)
     toolMsg cid =
       MessageTool

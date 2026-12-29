@@ -16,8 +16,8 @@
 --
 -- This module holds the execution core: the four input shapes, parallel
 -- execution, matching by name, the tool message shape, commands and the
--- output shape, the error policies and the argument injection. The routing
--- condition is added by a later step.
+-- output shape, the error policies and the argument injection, and the routing
+-- condition.
 --
 -- Injection removes every injected parameter from the model's arguments, then
 -- writes the whole state, a state field or the call identifier under its
@@ -36,6 +36,7 @@ module LangGraph.Prebuilt.ToolNode
   , InputShape (..)
   , ParsedInput (..)
   , parseToolNodeInput
+  , toolsCondition
   , ToolOutput (..)
   , ToolNodeUpdate (..)
   , ToolNodeOutput (..)
@@ -224,6 +225,29 @@ parseToolNodeInput key input = case input of
       case find ((== Assistant) . messageRole) (reverse messages) of
         Nothing -> Left "No AIMessage found in input"
         Just ai -> Right (messageToolCalls ai)
+
+-- | The standard tool routing condition. It reads the last message under the
+-- messages key (the state record and a mapping are read alike, a list is the
+-- messages themselves) and answers @tools@ when that message is an assistant
+-- message with at least one tool call, @__end__@ otherwise. A state with no
+-- messages, or a list of tool calls, is an error naming the state.
+toolsCondition :: Text -> ToolNodeInput -> Either Text Text
+toolsCondition key input = case input of
+  InputToolCalls _ -> Left "No messages found in input state to tool_edge: a list of tool calls has no last message"
+  InputMessages messages -> route messages
+  InputMapping value -> fromObject value
+  InputState value -> fromObject value
+  where
+    fromObject value = case value of
+      Object object
+        | Just (Array items) <- KeyMap.lookup (Key.fromText key) object ->
+            maybe (Left "Invalid message found in input state") route (traverse messageFromValue (toList items))
+      _ -> Left ("No messages found in input state to tool_edge: " <> Text.pack (show value))
+    route [] = Left "No messages found in input state to tool_edge: the state holds no messages"
+    route messages = case last messages of
+      ai
+        | messageRole ai == Assistant && not (null (messageToolCalls ai)) -> Right "tools"
+        | otherwise -> Right "__end__"
 
 -- | One result of a tool node: a tool message or a command.
 data ToolOutput
