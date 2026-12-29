@@ -2,10 +2,12 @@ module LangGraph.RuntimeSpec (spec) where
 
 import qualified Data.Aeson as Aeson
 import Data.Maybe (isJust, isNothing)
-import LangGraph.Runtime (ExecutionInfo (..), Runtime (..))
+import Data.IORef (newIORef)
+import Data.List (isInfixOf)
+import LangGraph.Runtime
 import LangGraph.Types (RunConfig (..))
 import LangGraph.Types.Config (defaultRunConfig, mergeConfigs)
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn, shouldSatisfy)
 
 -- | A runtime with every field absent and no-op callbacks.
 emptyRuntime :: Runtime
@@ -49,3 +51,54 @@ spec = describe "LangGraph.Runtime declarations" $ do
     isJust (configRuntime (mergeConfigs [defaultRunConfig, withRuntime])) `shouldBe` True
     isJust (configRuntime (mergeConfigs [withRuntime, defaultRunConfig])) `shouldBe` True
     isNothing (configRuntime (mergeConfigs [defaultRunConfig, defaultRunConfig])) `shouldBe` True
+  it "the default runtime accepts writes silently" $ do
+    runtimeStreamWriter defaultRuntime (Aeson.String "x")
+    runtimeHeartbeat defaultRuntime
+    runtimeDrainRequested defaultRuntime `shouldReturn` False
+    runtimeDrainReason defaultRuntime `shouldReturn` Nothing
+  it "execution information starts absent" $ do
+    runtimeExecutionInfo defaultRuntime `shouldBe` Nothing
+    either show (const "ok") (patchExecutionInfo id defaultRuntime)
+      `shouldSatisfy` ("not set" `isInfixOf`)
+    let patched = patchExecutionInfo (\i -> i { executionNodeAttempt = 2 })
+                    defaultRuntime { runtimeExecutionInfo = Just sampleInfo }
+    fmap (fmap executionNodeAttempt . runtimeExecutionInfo) patched `shouldBe` Right (Just 2)
+  it "a merge takes the newer context but keeps an older one when absent" $ do
+    let withCtx c = defaultRuntime { runtimeContext = Just (Aeson.String c) }
+        first = mergeRuntime (withCtx "abc") (withCtx "def")
+        second = mergeRuntime first defaultRuntime
+    runtimeContext first `shouldBe` Just (Aeson.String "def")
+    runtimeContext second `shouldBe` Just (Aeson.String "def")
+    runtimeContext (mergeRuntime (withCtx "abc") defaultRuntime)
+      `shouldBe` Just (Aeson.String "abc")
+  it "a merge keeps the run control" $ do
+    ref <- newIORef (Just "stop")
+    let control = RunControl ref
+        held = defaultRuntime { runtimeControl = Just control }
+    (runtimeControl (mergeRuntime held defaultRuntime) == Just control) `shouldBe` True
+    runtimeDrainReason (mergeRuntime held defaultRuntime) `shouldReturn` Just "stop"
+  it "overrides exactly the named fields, including back to nothing" $ do
+    let seed = defaultRuntime
+          { runtimeContext = Just (Aeson.String "abc")
+          , runtimePrevious = Just (Aeson.Number 1)
+          }
+        cleared = overrideRuntime noOverrides { overrideContext = Just Nothing } seed
+        replaced = overrideRuntime noOverrides { overridePrevious = Just (Just (Aeson.Number 2)) } seed
+    runtimeContext cleared `shouldBe` Nothing
+    runtimePrevious cleared `shouldBe` Just (Aeson.Number 1)
+    runtimeContext replaced `shouldBe` Just (Aeson.String "abc")
+    runtimePrevious replaced `shouldBe` Just (Aeson.Number 2)
+  it "builds a runtime from a configuration" $ do
+    isNothing (runtimeStore (runtimeFromConfig defaultRunConfig)) `shouldBe` True
+    runtimeContext (runtimeFromConfig defaultRunConfig { configRuntime = Just base }) `shouldBe` Just (Aeson.Bool True)
+  where
+    base = defaultRuntime { runtimeContext = Just (Aeson.Bool True) }
+    sampleInfo = ExecutionInfo
+      { executionCheckpointId = Nothing
+      , executionCheckpointNs = ""
+      , executionTaskId = "t"
+      , executionThreadId = Nothing
+      , executionRunId = Nothing
+      , executionNodeAttempt = 1
+      , executionNodeFirstAttemptTime = Nothing
+      }
