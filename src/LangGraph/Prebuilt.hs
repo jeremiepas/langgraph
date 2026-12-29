@@ -4,5 +4,8 @@
 --
 -- | The prebuilt graph constructors.
 --
+-- The umbrella of the chat model and tool ports, the tool node, the
+-- validation node, the agent builder and the human-review records.
+--
 -- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
 module LangGraph.Prebuilt () where

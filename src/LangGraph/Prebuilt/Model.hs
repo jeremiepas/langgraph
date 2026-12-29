@@ -2,7 +2,12 @@
 -- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The prebuilt model node.
+-- | The chat model port of the prebuilt agent.
+--
+-- A chat model is a record of functions, so no provider is a dependency: it
+-- is invoked with messages and a runtime, may bind a list of tools, and can
+-- produce a structured response from a response schema. A caller supplies a
+-- scripted model for tests.
 --
 -- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
 module LangGraph.Prebuilt.Model () where

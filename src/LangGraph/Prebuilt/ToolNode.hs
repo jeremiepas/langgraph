@@ -2,7 +2,17 @@
 -- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The prebuilt tool node executor.
+-- | The tool node and the tool routing condition.
+--
+-- The node executes the tool calls of the last assistant message in parallel
+-- and returns one tool message per call in call order; the output shape
+-- follows the input shape. An unknown tool gives the message
+-- @Error: \<name\> is not a valid tool, try one of [\<names\>].@. By default
+-- invalid arguments give an error tool message and a raising tool
+-- propagates; the error policy may catch everything, use a fixed text, catch
+-- listed types, format with a function or catch nothing. @toolsCondition@
+-- routes to @tools@ when the last message is an assistant message with tool
+-- calls and to @__end__@ otherwise.
 --
 -- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
 module LangGraph.Prebuilt.ToolNode () where

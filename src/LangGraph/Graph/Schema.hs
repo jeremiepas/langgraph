@@ -4,5 +4,14 @@
 --
 -- | The declared graph schema.
 --
+-- A schema is an explicit list of fields: each has a name, a channel kind, an
+-- optional initial value and, for a managed field, a managed-value
+-- specification. The schema also says how a partial update record is read
+-- into and written out of the state record. A field absent from an update
+-- leaves its channel unchanged, and a field no schema declares is ignored. A
+-- managed field is refused in an input or output schema, and two schemas that
+-- give one field different channel kinds are refused; both errors name the
+-- field.
+--
 -- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
 module LangGraph.Graph.Schema () where

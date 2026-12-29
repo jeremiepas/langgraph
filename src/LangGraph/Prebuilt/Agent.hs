@@ -2,7 +2,17 @@
 -- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The prebuilt agent.
+-- | The prebuilt tool-calling agent.
+--
+-- The agent builder assembles the standard loop from a chat model, a list of
+-- tools and options: an @agent@ node and a @tools@ node, routed to the tools,
+-- to the end or to a structured-response node. The state schema must hold
+-- @messages@ and @remaining_steps@, and @structured_response@ when a response
+-- format is given. The @v1@ route schedules the tool node once for all calls,
+-- the @v2@ route one task per call; another version is refused. A tool that
+-- returns directly ends the run, and the agent stops when the remaining-step
+-- limit would be exceeded. Every tool call in the history must have a result
+-- before the model is called.
 --
 -- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
 module LangGraph.Prebuilt.Agent () where

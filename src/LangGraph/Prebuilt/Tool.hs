@@ -2,7 +2,14 @@
 -- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The prebuilt tool node.
+-- | The tool port of the prebuilt agent.
+--
+-- A tool is a record of values: a name, a description, a JSON input schema,
+-- its injected arguments, a return-directly flag and a call from the JSON
+-- arguments to a result or an error. A tool may declare the whole state, one
+-- state field, the store, the runtime or the call identifier as injected;
+-- such arguments are left out of the input schema and overwrite any value
+-- the model supplied.
 --
 -- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
 module LangGraph.Prebuilt.Tool () where

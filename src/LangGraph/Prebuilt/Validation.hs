@@ -2,7 +2,14 @@
 -- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The prebuilt validation helpers.
+-- | The validation node.
+--
+-- The node checks the tool calls of the last assistant message against the
+-- validator registered under each tool name, without running the tools. A
+-- valid call gives a tool message with the validated arguments, an invalid
+-- call an error tool message with the validator's text. Results follow call
+-- order; an unknown tool name or a last message that is not an assistant
+-- message is refused.
 --
 -- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
 module LangGraph.Prebuilt.Validation () where

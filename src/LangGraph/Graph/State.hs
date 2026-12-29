@@ -2,7 +2,16 @@
 -- Adapted from LangGraph <https://github.com/langchain-ai/langgraph>, commit 3e3dbd4.
 -- Licensed under the MIT License; see LICENSE.
 --
--- | The state graph and its nodes.
+-- | The state graph builder and its compile step.
+--
+-- A node is registered by name with a body and optional policies; the name
+-- must be unique and must not be @__start__@, @__end__@ or contain @|@ or @:@.
+-- Edges link one source to one target, joins wait for several sources, and
+-- conditional edges route with a function and an optional path map. An edge
+-- cannot leave @__end__@ or enter @__start__@, and an unknown source or
+-- target is refused at the call. Compile refuses a graph with no entry point,
+-- an unknown endpoint, an interrupt on an unknown node or a node without a
+-- body, and returns a runnable graph; a compiled builder accepts no change.
 --
 -- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
 module LangGraph.Graph.State () where
