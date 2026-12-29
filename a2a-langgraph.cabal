@@ -390,6 +390,7 @@ test-suite spec
                   , LangGraph.Checkpoint.Conformance.ValueSpec
                   , LangGraph.ErrorsSpec
                   , LangGraph.Graph.MessageSpec
+                  , LangGraph.Graph.SchemaSpec
                   , LangGraph.Interrupt.InterruptSpec
                   , LangGraph.LicenseSpec
                   , LangGraph.Prebuilt.InterruptSpec

@@ -13,5 +13,205 @@
 -- give one field different channel kinds are refused; both errors name the
 -- field.
 --
--- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
-module LangGraph.Graph.Schema () where
+-- The channel kind of a field cannot be read back from a 'Field', which hides
+-- its channel type, so each field is also described by a 'FieldInfo'.
+module LangGraph.Graph.Schema
+  ( ChannelKind (..)
+  -- ^ The kind of channel that holds a field.
+  , ManagedValueSpec (..)
+  -- ^ The specification of a managed value.
+  , FieldInfo (..)
+  -- ^ The name, channel kind and managed-value specification of one field.
+  , ContextSpec (..)
+  -- ^ How a context value is read from and written to JSON.
+  , GraphSchema
+  -- ^ A declared graph schema.
+  , SchemaError (..)
+  -- ^ A refused schema declaration.
+  , mkGraphSchema
+  -- ^ Build a schema from a state spec and the descriptions of its fields.
+  , withInputSchema
+  -- ^ Declare the input schema of a schema.
+  , withOutputSchema
+  -- ^ Declare the output schema of a schema.
+  , withContext
+  -- ^ Declare the context codec of a schema.
+  , withManaged
+  -- ^ Declare a managed field in the state schema.
+  , schemaStateSpec
+  -- ^ Read the state spec of a schema.
+  , schemaInitial
+  -- ^ Read the initial state of a schema.
+  , schemaChannels
+  -- ^ Read the channel fields of a schema's state, in order.
+  , schemaManaged
+  -- ^ Read the managed fields of a schema's state, in order.
+  , schemaInput
+  -- ^ Read the input schema fields, defaulting to the state schema.
+  , schemaOutput
+  -- ^ Read the output schema fields, defaulting to the state schema.
+  , schemaContext
+  -- ^ Read the context codec of a schema.
+  ) where
+
+import Data.Aeson (Value)
+import qualified Data.Aeson as Aeson
+import Data.List (find)
+import Data.Maybe (isJust)
+import Data.Text (Text)
+import qualified Data.Text as Text
+import LangGraph.Channels.Declare (StateSpec, assembleState)
+
+-- | The kind of channel that holds a field.
+data ChannelKind
+  = -- | A last-value channel.
+    LastValueKind
+  | -- | An any-value channel.
+    AnyValueKind
+  | -- | A topic channel.
+    TopicKind
+  | -- | A binary-operator aggregate channel.
+    BinaryOperatorKind
+  | -- | An ephemeral-value channel.
+    EphemeralValueKind
+  | -- | An untracked-value channel.
+    UntrackedValueKind
+  | -- | A named barrier channel.
+    NamedBarrierKind
+  | -- | A delta channel.
+    DeltaKind
+  | -- | A managed value, which has no channel.
+    ManagedKind
+  deriving stock (Eq, Show)
+
+-- | The specification of a managed value.
+--
+-- A stand-in until the task-execution change provides the full type.
+data ManagedValueSpec
+  = -- | The number of steps left before the recursion limit.
+    RemainingStepsSpec
+  deriving stock (Eq, Show)
+
+-- | The description of one field of a schema.
+data FieldInfo = FieldInfo
+  { -- | The name of the field.
+    infoName :: Text
+  , -- | The kind of channel that holds the field.
+    infoKind :: ChannelKind
+  , -- | The managed-value specification, present for a managed field.
+    infoManaged :: Maybe ManagedValueSpec
+  }
+  deriving stock (Eq, Show)
+
+-- | How a context value is read from and written to JSON.
+data ContextSpec c = ContextSpec
+  { -- | Write the context as JSON.
+    contextEncode :: c -> Value
+  , -- | Read the context from JSON, failing with a reason.
+    contextDecode :: Value -> Either Text c
+  }
+
+-- | A declared graph schema: the state spec, the described fields of the
+--   state, the optional input and output fields and the context codec.
+data GraphSchema s u c = GraphSchema
+  { gsSpec :: StateSpec s u
+  , gsState :: [FieldInfo]
+  , gsInput :: Maybe [FieldInfo]
+  , gsOutput :: Maybe [FieldInfo]
+  , gsContext :: ContextSpec c
+  }
+
+-- | A refused schema declaration.
+data SchemaError
+  = -- | A managed field declared in an input or output schema, with the
+    --   field name and the schema it was declared in.
+    ManagedFieldNotPermitted Text Text
+  | -- | A field given different channel kinds by two schemas, with the field
+    --   name and the two kinds.
+    ChannelKindConflict Text ChannelKind ChannelKind
+  deriving stock (Eq)
+
+-- | Show the message of a schema error, naming the field.
+instance Show SchemaError where
+  show (ManagedFieldNotPermitted field schema) =
+    "Field " ++ Text.unpack field
+      ++ ": managed values are not permitted in an " ++ Text.unpack schema ++ " schema"
+  show (ChannelKindConflict field a b) =
+    "Field " ++ Text.unpack field ++ " has conflicting channel kinds: "
+      ++ show a ++ " and " ++ show b
+
+-- | The context codec of a schema with no context.
+noContext :: ContextSpec ()
+noContext = ContextSpec (const Aeson.Null) (const (Right ()))
+
+-- | Build a schema from a state spec and the descriptions of its fields.
+--
+-- The input and output schemas default to the state, and there is no context.
+mkGraphSchema :: StateSpec s u -> [FieldInfo] -> GraphSchema s u ()
+mkGraphSchema spec infos = GraphSchema spec infos Nothing Nothing noContext
+
+-- | Check the fields of an input or output schema: no managed field, and no
+--   channel kind that differs from the state's.
+checkPart :: Text -> [FieldInfo] -> [FieldInfo] -> Either SchemaError ()
+checkPart schema stateInfos = mapM_ check
+  where
+    check info
+      | isJust (infoManaged info) || infoKind info == ManagedKind =
+          Left (ManagedFieldNotPermitted (infoName info) schema)
+      | otherwise = case find ((== infoName info) . infoName) stateInfos of
+          Just other
+            | infoKind other /= infoKind info ->
+                Left (ChannelKindConflict (infoName info) (infoKind other) (infoKind info))
+          _ -> Right ()
+
+-- | Declare the input schema, refusing a managed field or a channel kind that
+--   differs from the state's, naming the field.
+withInputSchema :: [FieldInfo] -> GraphSchema s u c -> Either SchemaError (GraphSchema s u c)
+withInputSchema infos g = do
+  checkPart "input" (gsState g) infos
+  pure g { gsInput = Just infos }
+
+-- | Declare the output schema, refusing a managed field or a channel kind that
+--   differs from the state's, naming the field.
+withOutputSchema :: [FieldInfo] -> GraphSchema s u c -> Either SchemaError (GraphSchema s u c)
+withOutputSchema infos g = do
+  checkPart "output" (gsState g) infos
+  pure g { gsOutput = Just infos }
+
+-- | Declare the context codec of a schema.
+withContext :: ContextSpec c' -> GraphSchema s u c -> GraphSchema s u c'
+withContext ctx g = g { gsContext = ctx }
+
+-- | Declare a managed field in the state schema.
+withManaged :: Text -> ManagedValueSpec -> GraphSchema s u c -> GraphSchema s u c
+withManaged name managed g =
+  g { gsState = gsState g ++ [FieldInfo name ManagedKind (Just managed)] }
+
+-- | Read the state spec of a schema.
+schemaStateSpec :: GraphSchema s u c -> StateSpec s u
+schemaStateSpec = gsSpec
+
+-- | Read the initial state of a schema: the state assembled from its
+--   channels, with the declared initial value for each empty channel.
+schemaInitial :: GraphSchema s u c -> s
+schemaInitial = assembleState . gsSpec
+
+-- | Read the channel fields of a schema's state, in order.
+schemaChannels :: GraphSchema s u c -> [FieldInfo]
+schemaChannels g = [i | i <- gsState g, not (isJust (infoManaged i))]
+
+-- | Read the managed fields of a schema's state, in order.
+schemaManaged :: GraphSchema s u c -> [FieldInfo]
+schemaManaged g = [i | i <- gsState g, isJust (infoManaged i)]
+
+-- | Read the input schema fields, defaulting to the channel fields of the state.
+schemaInput :: GraphSchema s u c -> [FieldInfo]
+schemaInput g = maybe (schemaChannels g) id (gsInput g)
+
+-- | Read the output schema fields, defaulting to the channel fields of the state.
+schemaOutput :: GraphSchema s u c -> [FieldInfo]
+schemaOutput g = maybe (schemaChannels g) id (gsOutput g)
+
+-- | Read the context codec of a schema.
+schemaContext :: GraphSchema s u c -> ContextSpec c
+schemaContext = gsContext
