@@ -27,7 +27,10 @@ module LangGraph.Prebuilt.Agent
   , agentOptions
   , requiredStateKeys
   , checkStateSchema
+  , CompiledAgent (..)
   , createReactAgent
+  , compileAgent
+  , needMoreSteps
   , assemblePrompt
   , chatHistoryError
   , validateChatHistory
@@ -41,6 +44,9 @@ import Data.Maybe (isJust, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
+import LangChain.Core.Messages.AI (newAIMessage)
+import LangGraph.Checkpoint.Base (CheckpointSaver)
+import LangGraph.Store.Base (Store)
 import LangChain.Core.Messages.Base (Content (..), emptyBaseMessage, setMessageId)
 import LangChain.Core.Messages.Tool (ToolMessage (..))
 import LangChain.Core.Messages.System (SystemMessage (..))
@@ -167,7 +173,43 @@ data AgentOptions s u c = AgentOptions
     agentPreModelHook :: Maybe (NodeBody s)
   , -- | A node that runs after each model call (@post_model_hook@), if any.
     agentPostModelHook :: Maybe (NodeBody s)
+  , -- | Read the remaining-step counter of the state; the default never limits.
+    agentRemainingSteps :: s -> Int
+  , -- | The checkpointer the graph is run with, if any.
+    agentCheckpointer :: Maybe (CheckpointSaver Value)
+  , -- | The store the graph is run with, if any.
+    agentStore :: Maybe Store
+  , -- | The name of the graph, if any.
+    agentName :: Maybe Text
+  , -- | Whether the run prints debug output.
+    agentDebug :: Bool
+  , -- | The nodes to interrupt before.
+    agentInterruptBefore :: [Text]
+  , -- | The nodes to interrupt after.
+    agentInterruptAfter :: [Text]
   }
+
+-- | A compiled agent: the graph with the compile options it carries.
+data CompiledAgent s u c = CompiledAgent
+  { -- | The compiled graph.
+    caGraph :: CompiledGraph s u c
+  , -- | The checkpointer, if any.
+    caCheckpointer :: Maybe (CheckpointSaver Value)
+  , -- | The store, if any.
+    caStore :: Maybe Store
+  , -- | The name of the graph, if any.
+    caName :: Maybe Text
+  , -- | Whether the run prints debug output.
+    caDebug :: Bool
+  , -- | The nodes to interrupt before.
+    caInterruptBefore :: [Text]
+  , -- | The nodes to interrupt after.
+    caInterruptAfter :: [Text]
+  }
+
+-- | The text the agent answers with when it runs out of steps.
+needMoreSteps :: Text
+needMoreSteps = "Sorry, need more steps to process this request."
 
 -- | The route versions the builder accepts.
 supportedVersions :: [Text]
@@ -178,6 +220,7 @@ supportedVersions = ["v1", "v2"]
 agentOptions :: ChatModel -> [Tool] -> GraphSchema s u c -> (s -> [Message]) -> AgentOptions s u c
 agentOptions model tools schema getMessages =
   AgentOptions model tools schema getMessages Nothing Nothing "v2" Nothing Nothing
+    (const maxBound) Nothing Nothing Nothing False [] []
 
 -- | The keys the state schema must hold: @messages@, @remaining_steps@ and,
 -- when a response format is given, @structured_response@.
@@ -214,7 +257,14 @@ checkStateSchema withResponse schema
 -- the result in @structured_response@) or ends the run. The model receives the
 -- checked history with the prompt applied.
 createReactAgent :: AgentOptions s u c -> Either AgentError (CompiledGraph s u c)
-createReactAgent opts = do
+createReactAgent = fmap caGraph . compileAgent
+
+-- | Build the agent like 'createReactAgent' and compile it with the options
+-- (checkpointer, store, name, debug flag and interrupt lists). An interrupt on
+-- an unknown node is refused. When the remaining steps are below one the model
+-- is not called; below two, a reply with tool calls is replaced by a notice.
+compileAgent :: AgentOptions s u c -> Either AgentError (CompiledAgent s u c)
+compileAgent opts = do
   if agentVersion opts `elem` supportedVersions
     then Right ()
     else
@@ -231,10 +281,16 @@ createReactAgent opts = do
   let tools = agentTools opts
       model = if null tools then agentModel opts else chatBindTools (agentModel opts) tools
       getMessages = agentGetMessages opts
-      agentBody st = do
-        input <- modelInput (agentPrompt opts) (getMessages st)
-        reply <- chatInvoke model input defaultRuntime
-        pure (object ["messages" .= [messageToValue reply]])
+      notice = MessageAI (newAIMessage (emptyBaseMessage (TextContent needMoreSteps)) [] [] Nothing)
+      reply1 m = pure (object ["messages" .= [messageToValue m]])
+      agentBody st
+        | agentRemainingSteps opts st < 1 = reply1 notice
+        | otherwise = do
+            input <- modelInput (agentPrompt opts) (getMessages st)
+            reply <- chatInvoke model input defaultRuntime
+            if agentRemainingSteps opts st < 2 && not (null (messageToolCalls reply))
+              then reply1 notice
+              else reply1 reply
       structuredBody schemaValue st = do
         value <- chatStructured model schemaValue (getMessages st) defaultRuntime
         pure (object ["structured_response" .= value])
@@ -281,7 +337,21 @@ createReactAgent opts = do
               then addEdge "tools" entry g6
               else addConditionalEdges "tools" (branch routeTools) g6
   g <- either (Left . AgentError . Text.pack . show) Right built
-  either (Left . AgentError . Text.pack . show) Right (compileGraph [] g)
+  cg <-
+    either
+      (Left . AgentError . Text.pack . show)
+      Right
+      (compileGraph (agentInterruptBefore opts ++ agentInterruptAfter opts) g)
+  pure
+    CompiledAgent
+      { caGraph = cg
+      , caCheckpointer = agentCheckpointer opts
+      , caStore = agentStore opts
+      , caName = agentName opts
+      , caDebug = agentDebug opts
+      , caInterruptBefore = agentInterruptBefore opts
+      , caInterruptAfter = agentInterruptAfter opts
+      }
   where
     format = agentResponseFormat opts
 

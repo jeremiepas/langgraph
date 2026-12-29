@@ -32,7 +32,7 @@ import LangGraph.Graph.Message
   , messageText
   )
 import LangGraph.Prebuilt.Agent
-import LangGraph.Prebuilt.Model (Prompt (..), chatInvoke, scriptedModel)
+import LangGraph.Prebuilt.Model (Prompt (..), chatInvoke, mkChatModel, scriptedModel)
 import LangGraph.Runtime (defaultRuntime)
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn, shouldSatisfy, shouldThrow)
 
@@ -211,3 +211,65 @@ spec = describe "LangGraph.Prebuilt.Agent" $ do
       msg <- refused (createReactAgent ((agentOptions model [] agentSchemaOk messagesStateMessages) {agentVersion = "v3"}))
       msg `shouldSatisfy` Text.isInfixOf "v1"
       msg `shouldSatisfy` Text.isInfixOf "v2"
+  describe "limits, structured response and compile options" $ do
+    let respSchema =
+          withStateCodec
+            (\(MessagesState ms) -> object ["messages" .= map messageToValue ms])
+            decodeResp
+            ( withManaged "structured_response" RemainingStepsSpec
+                (withManaged "remaining_steps" RemainingStepsSpec messagesState)
+            )
+        decodeResp v = case v of
+          Object o -> case (KeyMap.lookup "structured_response" o, KeyMap.lookup "messages" o) of
+            (Just (Object r), _) -> case KeyMap.lookup "temperature" r of
+              Just (Number n) ->
+                Right (MessagesUpdate (Just [ChannelUpdateValue [human ("structured:" <> Text.pack (show (truncate n :: Int)))]]))
+              _ -> Left "no temperature"
+            (_, Just (Array xs)) ->
+              maybe (Left "bad message") (Right . MessagesUpdate . Just . (: []) . ChannelUpdateValue) (mapM messageFromValue (toList xs))
+            _ -> Right (MessagesUpdate Nothing)
+          _ -> Left "not an object"
+        failing = mkChatModel (\_ _ -> fail "the model must not be called") (\_ _ _ -> pure Null)
+        exchange = [human "weather?", ai "" [call "c1"], toolResult "c1", ai "sunny" []]
+        runIn schema name ms cg = do
+          sp <- either (fail . show) (pure . fst) $
+            stepChannels (schemaStateSpec schema) (MessagesUpdate (Just [ChannelUpdateValue ms]))
+          case lookup name (cgNodes cg) >>= wireStateNode schema . cnNode of
+            Nothing -> fail "no node"
+            Just wired -> wired sp >>= either (fail . show) (pure . assembleState . fst)
+    it "a structured response is stored" $ do
+      let model = mkChatModel (\_ _ -> pure (ai "sunny" [])) (\_ _ _ -> pure (object ["temperature" .= (75 :: Int)]))
+          opts = (agentOptions model [] respSchema messagesStateMessages) {agentResponseFormat = Just (object [])}
+      cg <- either (fail . show) pure (createReactAgent opts)
+      map fst (cgNodes cg) `shouldBe` ["agent", "generate_structured_response"]
+      MessagesState out <- runIn respSchema "generate_structured_response" exchange cg
+      length out `shouldBe` 5
+      map messageText (take 4 out) `shouldBe` map messageText exchange
+      messageText (last out) `shouldBe` "structured:75"
+    it "a state below the step limit does not call the model" $ do
+      let opts = (agentOptions failing [] agentSchemaOk messagesStateMessages) {agentRemainingSteps = const 0}
+      cg <- either (fail . show) pure (createReactAgent opts)
+      MessagesState out <- runIn agentSchemaOk "agent" [human "hi"] cg
+      map messageText out `shouldBe` ["hi", needMoreSteps]
+    it "a reply with tool calls on the last step is replaced by the notice" $ do
+      let model = scriptedModel (const (ai "" [call "c1"]))
+          opts = (agentOptions model [] agentSchemaOk messagesStateMessages) {agentRemainingSteps = const 1}
+      cg <- either (fail . show) pure (createReactAgent opts)
+      MessagesState out <- runIn agentSchemaOk "agent" [human "hi"] cg
+      map messageText out `shouldBe` ["hi", needMoreSteps]
+    it "the compile options are carried and interrupts are checked" $ do
+      let model = scriptedModel (const (ai "x" []))
+          opts =
+            (agentOptions model [] agentSchemaOk messagesStateMessages)
+              { agentName = Just "weather"
+              , agentDebug = True
+              , agentInterruptBefore = ["agent"]
+              }
+      ca <- either (fail . show) pure (compileAgent opts)
+      caName ca `shouldBe` Just "weather"
+      caDebug ca `shouldBe` True
+      caInterruptBefore ca `shouldBe` ["agent"]
+      caInterruptAfter ca `shouldBe` []
+      isJust (caStore ca) `shouldBe` False
+      msg <- refused (compileAgent opts {agentInterruptAfter = ["ghost"]})
+      msg `shouldSatisfy` Text.isInfixOf "ghost"
