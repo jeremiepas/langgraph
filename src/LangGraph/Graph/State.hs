@@ -55,6 +55,14 @@ module LangGraph.Graph.State
   -- ^ Read the nodes with the builder defaults applied to unset policies.
   , checkNodeBodies
   -- ^ Refuse a builder with a node that still has no body.
+  , addEdge
+  -- ^ Add a directed edge from one source to one target.
+  , addJoin
+  -- ^ Add one barrier edge from several sources to one target.
+  , graphEdges
+  -- ^ Read the plain edges in insertion order.
+  , graphJoins
+  -- ^ Read the joins in insertion order.
   ) where
 
 import Data.Aeson (Value)
@@ -95,6 +103,8 @@ data StateGraph s u c = StateGraph
   { sgSchema :: GraphSchema s u c
   , sgNodes :: [(Text, StateNode s)]
   , sgDefaults :: NodeDefaults
+  , sgEdges :: [(Text, Text)]
+  , sgJoins :: [([Text], Text)]
   }
 
 -- | A refused builder call or compile; each error names the node.
@@ -109,6 +119,12 @@ data StateGraphError
     UnknownNode Text
   | -- | Compile found a node with no body.
     NodeWithoutBody Text
+  | -- | An edge cannot start at @__end__@.
+    EdgeFromEnd
+  | -- | An edge cannot end at @__start__@.
+    EdgeToStart
+  | -- | A join was given no source.
+    JoinWithoutSource
   deriving stock (Eq)
 
 -- | Show the message of a builder error, naming the node and the reason.
@@ -119,6 +135,9 @@ instance Show StateGraphError where
     "Node `" ++ Text.unpack n ++ "`: '" ++ [c] ++ "' is a reserved character and is not allowed in node names."
   show (UnknownNode n) = "Found no node named `" ++ Text.unpack n ++ "`."
   show (NodeWithoutBody n) = "Node `" ++ Text.unpack n ++ "` has no body; set one with setNode before compile."
+  show EdgeFromEnd = "Edge cannot start at `__end__`."
+  show EdgeToStart = "Edge cannot end at `__start__`."
+  show JoinWithoutSource = "A join needs at least one source."
 
 -- | The reserved name of the entry node.
 startNode :: Text
@@ -142,7 +161,7 @@ deferredNode = StateNode Nothing Nothing Nothing Nothing
 
 -- | Create a builder from a schema: no node and no default policy.
 newStateGraph :: GraphSchema s u c -> StateGraph s u c
-newStateGraph schema = StateGraph schema [] noDefaults
+newStateGraph schema = StateGraph schema [] noDefaults [] []
 
 -- | Set the builder defaults; they are applied to every node that leaves a
 --   policy unset when the graph is compiled.
@@ -203,6 +222,46 @@ resolvedNodes g = [(n, resolve x) | (n, x) <- sgNodes g]
         , nodeCache = maybe (defaultCache d) Just (nodeCache x)
         , nodeTimeout = maybe (defaultTimeout d) Just (nodeTimeout x)
         }
+
+-- | Check one edge endpoint pair: the source must not be @__end__@, the target
+--   must not be @__start__@, the source must be @__start__@ or registered, and
+--   the target must be @__end__@ or registered.
+checkEndpoints :: [Text] -> Text -> StateGraph s u c -> Either StateGraphError ()
+checkEndpoints sources target g = do
+  mapM_ (\s -> if s == endNode then Left EdgeFromEnd else Right ()) sources
+  if target == startNode then Left EdgeToStart else Right ()
+  mapM_ (\s -> known s startNode) sources
+  known target endNode
+  where
+    known n special
+      | n == special || isJust (lookup n (sgNodes g)) = Right ()
+      | otherwise = Left (UnknownNode n)
+
+-- | Add a directed edge. It is refused at the call when the source is
+--   @__end__@, the target is @__start__@, or an endpoint is not registered
+--   (the source may be @__start__@ and the target may be @__end__@). Several
+--   edges leaving one source are all taken.
+addEdge :: Text -> Text -> StateGraph s u c -> Either StateGraphError (StateGraph s u c)
+addEdge source target g = do
+  checkEndpoints [source] target g
+  pure g {sgEdges = sgEdges g ++ [(source, target)]}
+
+-- | Add a join: the target runs once, after every source has completed. The
+--   join is recorded as one barrier over all its sources and is refused under
+--   the same endpoint rules as 'addEdge'; it needs at least one source.
+addJoin :: [Text] -> Text -> StateGraph s u c -> Either StateGraphError (StateGraph s u c)
+addJoin [] _ _ = Left JoinWithoutSource
+addJoin sources target g = do
+  checkEndpoints sources target g
+  pure g {sgJoins = sgJoins g ++ [(sources, target)]}
+
+-- | Read the plain edges as (source, target) pairs in insertion order.
+graphEdges :: StateGraph s u c -> [(Text, Text)]
+graphEdges = sgEdges
+
+-- | Read the joins as (sources, target) pairs in insertion order.
+graphJoins :: StateGraph s u c -> [([Text], Text)]
+graphJoins = sgJoins
 
 -- | Refuse a builder with a node that still has no body, naming the first.
 --   Compile runs this check.

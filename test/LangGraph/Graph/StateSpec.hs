@@ -56,5 +56,33 @@ spec = describe "LangGraph.Graph.State" $ do
         g = setNodeDefaults noDefaults {defaultTimeout = Just dflt} g1
     [(n, nodeTimeout x) | (n, x) <- resolvedNodes g]
       `shouldBe` [("own", Just own), ("plain", Just dflt)]
+  it "a join waits for both sources" $ do
+    let g0 = ok (addNode "a" (stateNode body) (newStateGraph schema))
+        g1 = ok (addNode "b" (stateNode body) g0)
+        g2 = ok (addNode "c" (stateNode body) g1)
+        g = ok (addJoin ["a", "b"] "c" (ok (addEdge "a" "b" (ok (addEdge "__start__" "a" g2)))))
+    graphEdges g `shouldBe` [("__start__", "a"), ("a", "b")]
+    graphJoins g `shouldBe` [(["a", "b"], "c")]
+  it "an edge from an unknown source is refused immediately" $ do
+    e <- failure (addEdge "ghost" "agent" withAgent)
+    e `shouldBe` UnknownNode "ghost"
+    show e `shouldBe` "Found no node named `ghost`."
+    e2 <- failure (addEdge "agent" "ghost" withAgent)
+    e2 `shouldBe` UnknownNode "ghost"
+  it "edges from __end__ and to __start__ are refused" $ do
+    e1 <- failure (addEdge "__end__" "agent" withAgent)
+    e1 `shouldBe` EdgeFromEnd
+    e2 <- failure (addEdge "agent" "__start__" withAgent)
+    e2 `shouldBe` EdgeToStart
+    e3 <- failure (addJoin ["agent", "__end__"] "agent" withAgent)
+    e3 `shouldBe` EdgeFromEnd
+    e4 <- failure (addJoin [] "agent" withAgent)
+    e4 `shouldBe` JoinWithoutSource
+  it "several plain edges leaving one source are all kept" $ do
+    let g0 = ok (addNode "l" (stateNode body) withAgent)
+        g1 = ok (addNode "r" (stateNode body) g0)
+        g = ok (addEdge "agent" "r" (ok (addEdge "agent" "l" g1)))
+    graphEdges g `shouldBe` [("agent", "l"), ("agent", "r")]
+    graphJoins g `shouldBe` []
   where
     ok' = either (error . show) id
