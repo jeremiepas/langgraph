@@ -17,6 +17,11 @@
 -- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
 module LangGraph.Prebuilt.Agent
   ( AgentError (..)
+  , AgentOptions (..)
+  , agentOptions
+  , requiredStateKeys
+  , checkStateSchema
+  , createReactAgent
   , assemblePrompt
   , chatHistoryError
   , validateChatHistory
@@ -24,14 +29,29 @@ module LangGraph.Prebuilt.Agent
   ) where
 
 import Control.Exception (Exception, throwIO)
-import Data.Maybe (mapMaybe)
+import Data.Aeson (Value, object, (.=))
+import Data.Maybe (isJust, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
 import LangChain.Core.Messages.Base (Content (..), emptyBaseMessage)
 import LangChain.Core.Messages.System (SystemMessage (..))
+import LangChain.Core.Messages (messageToValue)
 import LangGraph.Graph.Message (Message (..), ToolCall (..), messageToolCallId, messageToolCalls)
-import LangGraph.Prebuilt.Model (Prompt (..))
+import LangGraph.Graph.Schema (FieldInfo (..), GraphSchema, schemaChannels, schemaManaged)
+import LangGraph.Graph.State
+  ( CompiledGraph
+  , addEdge
+  , addNode
+  , compileGraph
+  , endNode
+  , newStateGraph
+  , setEntryPoint
+  , stateNode
+  )
+import LangGraph.Prebuilt.Model (ChatModel (..), Prompt (..))
+import LangGraph.Prebuilt.Tool (Tool)
+import LangGraph.Runtime (defaultRuntime)
 
 -- | An error of the agent: a refused prompt or a refused chat history.
 newtype AgentError = AgentError Text
@@ -98,3 +118,83 @@ validateChatHistory messages =
 -- then the prompt is assembled.
 modelInput :: Maybe Prompt -> [Message] -> IO [Message]
 modelInput prompt messages = validateChatHistory messages >> assemblePrompt prompt messages
+
+-- | The options of the agent builder.
+data AgentOptions s u c = AgentOptions
+  { -- | The chat model.
+    agentModel :: ChatModel
+  , -- | The tools of the model; an empty list gives the agent with no tool calling.
+    agentTools :: [Tool]
+  , -- | The state schema; it must declare @messages@ and @remaining_steps@, and
+    --   @structured_response@ when a response format is given.
+    agentSchema :: GraphSchema s u c
+  , -- | Read the message history from the state record.
+    agentGetMessages :: s -> [Message]
+  , -- | The prompt, if any.
+    agentPrompt :: Maybe Prompt
+  , -- | The JSON schema of the structured response, if one is wanted.
+    agentResponseFormat :: Maybe Value
+  }
+
+-- | The options of an agent with no prompt and no response format.
+agentOptions :: ChatModel -> [Tool] -> GraphSchema s u c -> (s -> [Message]) -> AgentOptions s u c
+agentOptions model tools schema getMessages =
+  AgentOptions model tools schema getMessages Nothing Nothing
+
+-- | The keys the state schema must hold: @messages@, @remaining_steps@ and,
+-- when a response format is given, @structured_response@.
+requiredStateKeys :: Bool -> [Text]
+requiredStateKeys withResponse =
+  ["messages", "remaining_steps"] ++ ["structured_response" | withResponse]
+
+-- | Check the state schema for the required keys; the error names every
+-- missing key.
+checkStateSchema :: Bool -> GraphSchema s u c -> Either AgentError ()
+checkStateSchema withResponse schema
+  | null missing = Right ()
+  | otherwise =
+      Left
+        ( AgentError
+            ( "Missing required key(s) "
+                <> Text.pack (show missing)
+                <> " in state_schema"
+            )
+        )
+  where
+    declared = map infoName (schemaChannels schema ++ schemaManaged schema)
+    missing = [k | k <- requiredStateKeys withResponse, k `notElem` declared]
+
+-- | Build the agent graph from a chat model and options.
+--
+-- The state schema is checked first. With no tool, the graph holds a single
+-- @agent@ node that starts the run and ends it; with a response format it is
+-- followed by a @generate_structured_response@ node that stores the result in
+-- @structured_response@. The model receives the checked history with the
+-- prompt applied. Tool calling is not assembled yet, so a non-empty tool list
+-- is refused.
+createReactAgent :: AgentOptions s u c -> Either AgentError (CompiledGraph s u c)
+createReactAgent opts = do
+  checkStateSchema (isJust format) (agentSchema opts)
+  if null (agentTools opts) then Right () else Left (AgentError "Tool calling is not supported yet.")
+  let model = agentModel opts
+      agentBody st = do
+        input <- modelInput (agentPrompt opts) (agentGetMessages opts st)
+        reply <- chatInvoke model input defaultRuntime
+        pure (object ["messages" .= [messageToValue reply]])
+      structuredBody schemaValue st = do
+        value <- chatStructured model schemaValue (agentGetMessages opts st) defaultRuntime
+        pure (object ["structured_response" .= value])
+      structuredName = "generate_structured_response"
+      built = do
+        g0 <- addNode "agent" (stateNode agentBody) (newStateGraph (agentSchema opts))
+        g1 <- setEntryPoint "agent" g0
+        case format of
+          Nothing -> addEdge "agent" endNode g1
+          Just fmt -> do
+            g2 <- addNode structuredName (stateNode (structuredBody fmt)) g1
+            g3 <- addEdge "agent" structuredName g2
+            addEdge structuredName endNode g3
+  g <- either (Left . AgentError . Text.pack . show) Right built
+  either (Left . AgentError . Text.pack . show) Right (compileGraph [] g)
+  where
+    format = agentResponseFormat opts

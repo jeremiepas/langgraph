@@ -1,8 +1,23 @@
 {-# LANGUAGE OverloadedStrings #-}
 module LangGraph.Prebuilt.AgentSpec (spec) where
 
-import Data.Aeson (object)
+import Data.Aeson (Value (..), object, (.=))
+import qualified Data.Aeson.KeyMap as KeyMap
+import Data.Foldable (toList)
 import Data.Maybe (isJust)
+import LangChain.Core.Messages (messageFromValue, messageToValue)
+import LangGraph.Channels.Declare (StateSpec, assembleState, mkStateSpec, stepChannels)
+import LangGraph.Graph.Message (MessagesState (..), MessagesUpdate (..), Role (..), messageRole, messagesState)
+import LangGraph.Graph.Schema
+  ( GraphSchema
+  , ManagedValueSpec (..)
+  , mkGraphSchema
+  , schemaStateSpec
+  , withManaged
+  , withStateCodec
+  )
+import LangGraph.Graph.State (CompiledGraph (..), CompiledNode (..), wireStateNode)
+import LangGraph.Types (ChannelUpdate (..))
 import Data.Text (Text)
 import qualified Data.Text as Text
 import LangChain.Core.Messages.AI (newAIMessage)
@@ -18,7 +33,7 @@ import LangGraph.Graph.Message
 import LangGraph.Prebuilt.Agent
 import LangGraph.Prebuilt.Model (Prompt (..), chatInvoke, scriptedModel)
 import LangGraph.Runtime (defaultRuntime)
-import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn, shouldSatisfy, shouldThrow)
+import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn, shouldSatisfy, shouldThrow)
 
 human :: Text -> Message
 human t = MessageHuman (HumanMessage (emptyBaseMessage (TextContent t)))
@@ -33,9 +48,79 @@ toolResult :: Text -> Message
 toolResult i =
   MessageTool (ToolMessage (emptyBaseMessage (TextContent "ok")) i Nothing MessageSuccess)
 
--- | The tests of prompt assembly and the chat-history check.
+-- | The messages schema with the remaining-steps managed field and a codec.
+agentSchemaOk :: GraphSchema MessagesState MessagesUpdate ()
+agentSchemaOk =
+  withStateCodec
+    (\(MessagesState ms) -> object ["messages" .= map messageToValue ms])
+    decodeUpdate
+    (withManaged "remaining_steps" RemainingStepsSpec messagesState)
+  where
+    decodeUpdate v = case v of
+      Object o -> case KeyMap.lookup "messages" o of
+        Just (Array xs) ->
+          maybe
+            (Left "bad message")
+            (Right . MessagesUpdate . Just . (: []) . ChannelUpdateValue)
+            (mapM messageFromValue (toList xs))
+        _ -> Right (MessagesUpdate Nothing)
+      _ -> Left "not an object"
+
+-- | A schema that declares no field at all.
+emptySchema :: GraphSchema () () ()
+emptySchema = mkGraphSchema (mkStateSpec () []) []
+
+-- | The error of a refused build, or a test failure.
+refused :: Either AgentError a -> IO Text
+refused = either (\(AgentError m) -> pure m) (const (expectationFailure "expected an error" >> fail "none"))
+
+-- | The state after a human message was written.
+startWith :: Text -> IO (StateSpec MessagesState MessagesUpdate)
+startWith t =
+  either (fail . show) (pure . fst) $
+    stepChannels (schemaStateSpec agentSchemaOk) (MessagesUpdate (Just [ChannelUpdateValue [human t]]))
+
+-- | Run the compiled @agent@ node on a state spec and read the final state.
+runAgentNode
+  :: CompiledGraph MessagesState MessagesUpdate ()
+  -> StateSpec MessagesState MessagesUpdate
+  -> IO MessagesState
+runAgentNode cg sp = case lookup "agent" (cgNodes cg) >>= wireStateNode agentSchemaOk . cnNode of
+  Nothing -> fail "no agent node"
+  Just wired -> wired sp >>= either (fail . show) (pure . assembleState . fst)
+
+-- | The tests of the agent builder, prompt assembly and the chat-history check.
 spec :: Spec
 spec = describe "LangGraph.Prebuilt.Agent" $ do
+  it "no prompt and no tools" $ do
+    let model = scriptedModel (\ms -> ai (messageText (last ms)) [])
+        opts = agentOptions model [] agentSchemaOk messagesStateMessages
+    cg <- either (fail . show) pure (createReactAgent opts)
+    map fst (cgNodes cg) `shouldBe` ["agent"]
+    start <- startWith "hi?"
+    MessagesState final <- runAgentNode cg start
+    map messageText final `shouldBe` ["hi?", "hi?"]
+    map messageRole final `shouldBe` [Human, Assistant]
+  it "a text prompt feeds the agent node" $ do
+    let model = scriptedModel (\ms -> ai (Text.intercalate "-" (map messageText ms)) [])
+        opts = (agentOptions model [] agentSchemaOk messagesStateMessages) {agentPrompt = Just (PromptText "Foo")}
+    cg <- either (fail . show) pure (createReactAgent opts)
+    start <- startWith "hi?"
+    MessagesState final <- runAgentNode cg start
+    map messageText final `shouldBe` ["hi?", "Foo-hi?"]
+  it "a response format requires structured_response" $ do
+    let model = scriptedModel (const (ai "x" []))
+        opts = (agentOptions model [] agentSchemaOk messagesStateMessages) {agentResponseFormat = Just (object [])}
+    refused (createReactAgent opts) >>= (`shouldSatisfy` Text.isInfixOf "structured_response")
+  it "an error names each missing state key" $ do
+    let model = scriptedModel (const (ai "x" []))
+    msg <- refused (createReactAgent (agentOptions model [] emptySchema (const [])))
+    msg `shouldSatisfy` Text.isInfixOf "messages"
+    msg `shouldSatisfy` Text.isInfixOf "remaining_steps"
+    msg `shouldSatisfy` (not . Text.isInfixOf "structured_response")
+    only <- refused (createReactAgent (agentOptions model [] messagesState messagesStateMessages))
+    only `shouldSatisfy` Text.isInfixOf "remaining_steps"
+    only `shouldSatisfy` (not . Text.isInfixOf "\"messages\"")
   it "a text prompt becomes a system message" $ do
     let model = scriptedModel (\ms -> ai (Text.intercalate "-" (map messageText ms)) [])
     input <- assemblePrompt (Just (PromptText "Foo")) [human "hi?"]
