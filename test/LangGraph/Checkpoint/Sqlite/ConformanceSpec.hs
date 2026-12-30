@@ -176,7 +176,7 @@ tempDbPath index = do
   dir <- getTemporaryDirectory
   pure $
     dir
-      </> ( "a2a-langgraph-checkpoint-sqlite-conformance-"
+      </> ( "langgraph-checkpoint-sqlite-conformance-"
               <> show index
               <> "-"
               <> show now

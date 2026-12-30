@@ -119,17 +119,53 @@ import LangGraph.Checkpoint.Serde.AllowlistSpec qualified as AllowlistSpec
 import LangGraph.Checkpoint.Serde.EncryptedSpec qualified as EncryptedSpec
 import LangGraph.Checkpoint.Serde.EventHooksSpec qualified as EventHooksSpec
 import LangGraph.Checkpoint.Serde.SerdeSpec qualified as SerdeSpec
+import LangGraph.ConcurrencySpec qualified as ConcurrencySpec
 import LangGraph.ErrorsSpec qualified as ErrorsSpec
-import LangGraph.Graph.SchemaSpec qualified as GraphSchemaSpec
-import LangGraph.Graph.StateSpec qualified as GraphStateSpec
+import LangGraph.FuncSpec qualified as FuncSpec
+import LangGraph.Graph.BranchSpec qualified as GraphBranchSpec
 import LangGraph.Interrupt.InterruptSpec qualified as InterruptSpec
 import LangGraph.LicenseSpec qualified as LicenseSpec
+import LangGraph.Managed.BaseSpec qualified as ManagedBaseSpec
+import LangGraph.Managed.IsLastStepSpec qualified as ManagedIsLastStepSpec
+import LangGraph.Pregel.CallSpec qualified as PregelCallSpec
+import LangGraph.Pregel.ConstantsSpec qualified as PregelConstantsSpec
+import LangGraph.Pregel.DebugSpec qualified as PregelDebugSpec
+import LangGraph.Pregel.InterruptSpec qualified as PregelInterruptSpec
+import LangGraph.Pregel.ReplaySpec qualified as PregelReplaySpec
+import LangGraph.Pregel.SubgraphSpec qualified as PregelSubgraphSpec
+import LangGraph.Pregel.TaskStatusSpec qualified as PregelTaskStatusSpec
+import LangGraph.Pregel.ExecutorSpec qualified as PregelExecutorSpec
+import LangGraph.Pregel.AlgoSpec qualified as PregelAlgoSpec
+import LangGraph.Pregel.FailureSpec qualified as PregelFailureSpec
+import LangGraph.Pregel.GraphSpec qualified as PregelGraphSpec
+import LangGraph.Pregel.IOSpec qualified as PregelIOSpec
+import LangGraph.Pregel.LicenseSpec qualified as PregelLicenseSpec
+import LangGraph.Pregel.LoopSpec qualified as PregelLoopSpec
+import LangGraph.Pregel.NodeIOIntegrationSpec qualified as NodeIOIntegrationSpec
+import LangGraph.Pregel.NodeSpec qualified as PregelNodeSpec
+import LangGraph.Pregel.ReadSpec qualified as PregelReadSpec
+import LangGraph.Pregel.RunnerSpec qualified as PregelRunnerSpec
+import LangGraph.Pregel.TimeoutSpec qualified as PregelTimeoutSpec
+import LangGraph.Pregel.ValidateSpec qualified as PregelValidateSpec
+import LangGraph.Pregel.WriteSpec qualified as PregelWriteSpec
+import LangGraph.Graph.SchemaSpec qualified as GraphSchemaSpec
+import LangGraph.Graph.StateSpec qualified as GraphStateSpec
 import LangGraph.PrebuiltIntegrationSpec qualified as PrebuiltIntegrationSpec
 import LangGraph.Prebuilt.AgentSpec qualified as PrebuiltAgentSpec
 import LangGraph.Prebuilt.InterruptSpec qualified as PrebuiltInterruptSpec
 import LangGraph.Prebuilt.ToolSpec qualified as PrebuiltToolSpec
 import LangGraph.Prebuilt.ModelSpec qualified as PrebuiltModelSpec
 import LangGraph.Retry.RetrySpec qualified as RetrySpec
+import LangGraph.ScratchpadSpec qualified as ScratchpadSpec
+import LangGraph.Stream.MuxSpec qualified as StreamMuxSpec
+import LangGraph.Stream.LifecycleSpec qualified as LifecycleSpec
+import LangGraph.Prebuilt.ToolCallSpec qualified as ToolCallSpec
+import LangGraph.Stream.TransformersSpec qualified as StreamTransformersSpec
+import LangGraph.StreamSpec qualified as LangGraphStreamSpec
+import LangGraph.Stream.ChannelSpec qualified as StreamChannelSpec
+import LangGraph.Stream.RunSpec qualified as StreamRunSpec
+import LangGraph.Stream.SourceSpec qualified as StreamSourceSpec
+import LangGraph.Stream.TypesSpec qualified as LangGraphStreamTypesSpec
 import LangGraph.Store.BaseStoreSpec qualified as BaseStoreSpec
 import LangGraph.Store.EmbedSpec qualified as EmbedSpec
 import LangGraph.Store.FilterSpec qualified as FilterSpec
@@ -236,6 +272,7 @@ main = hspec $ do
   StreamModelSpec.spec
   StreamUmbrellaSpec.spec
   StreamSpec.spec
+  LifecycleSpec.spec
   CacheKeySpec.spec
   MemoryCacheSpec.spec
   SqliteCacheSpec.spec
@@ -284,17 +321,52 @@ main = hspec $ do
   NamedBarrierValueSpec.spec
   TopicSpec.spec
   UntrackedValueSpec.spec
+  ConcurrencySpec.spec
   ErrorsSpec.spec
-  GraphSchemaSpec.spec
-  GraphStateSpec.spec
+  FuncSpec.spec
+  GraphBranchSpec.spec
   InterruptSpec.spec
   LicenseSpec.spec
+  ManagedBaseSpec.spec
+  ManagedIsLastStepSpec.spec
+  PregelCallSpec.spec
+  PregelExecutorSpec.spec
+  PregelIOSpec.spec
+  PregelAlgoSpec.spec
+  PregelGraphSpec.spec
+  PregelLicenseSpec.spec
+  PregelLoopSpec.spec
+  PregelFailureSpec.spec
+  NodeIOIntegrationSpec.spec
+  PregelNodeSpec.spec
+  PregelReadSpec.spec
+  PregelRunnerSpec.spec
+  PregelTimeoutSpec.spec
+  PregelValidateSpec.spec
+  PregelWriteSpec.spec
+  PregelConstantsSpec.spec
+  PregelDebugSpec.spec
+  PregelInterruptSpec.spec
+  PregelReplaySpec.spec
+  PregelSubgraphSpec.spec
+  PregelTaskStatusSpec.spec
+  GraphSchemaSpec.spec
+  GraphStateSpec.spec
   PrebuiltAgentSpec.spec
   PrebuiltIntegrationSpec.spec
   PrebuiltInterruptSpec.spec
   PrebuiltToolSpec.spec
   PrebuiltModelSpec.spec
   RetrySpec.spec
+  ScratchpadSpec.spec
+  StreamMuxSpec.spec
+  StreamTransformersSpec.spec
+  LangGraphStreamSpec.spec
+  StreamChannelSpec.spec
+  StreamRunSpec.spec
+  StreamSourceSpec.spec
+  LangGraphStreamTypesSpec.spec
+  ToolCallSpec.spec
   BaseStoreSpec.spec
   EmbedSpec.spec
   FilterSpec.spec

@@ -57,7 +57,7 @@ withTempDirectory action = bracket create removeDirectoryRecursive action
   where
     create = do
       base <- getTemporaryDirectory
-      (path, handle) <- openTempFile base "a2a-langgraph-embeddings-dump"
+      (path, handle) <- openTempFile base "langgraph-embeddings-dump"
       hClose handle
       removeFile path
       createDirectory path

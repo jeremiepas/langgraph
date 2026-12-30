@@ -84,7 +84,7 @@ spec = describe "LangChain.Core.Callbacks.Input" $ do
 
   describe "printText" $ do
     it "writes the text and its end text to a temporary file and flushes it" $ do
-      withSystemTempFile "a2a-langgraph-input-spec" $ \_path handle -> do
+      withSystemTempFile "langgraph-input-spec" $ \_path handle -> do
         printText handle (Just "blue") "hello" "END"
         hSeek handle AbsoluteSeek 0
         contents <- TextIO.hGetContents handle

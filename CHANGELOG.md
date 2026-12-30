@@ -1,14 +1,31 @@
 # Changelog
 
-All notable changes to `a2a-langgraph` are listed here. Versions follow the
+All notable changes to `langgraph` are listed here. Versions follow the
 [Package Versioning Policy](https://pvp.haskell.org): `A.B.C.D`, where `A.B` changes when the API
 breaks, `C` when something is added and `D` for a fix.
 
 ## Unreleased
 
+- Add the state graph builder, the declared state schema, the message state, the runtime and the
+  prebuilt tool-calling agent (`LangGraph.Graph.*`, `LangGraph.Runtime`, `LangGraph.Prebuilt.*`),
+  documented in `docs/state-graph.md`.
+
+## 0.1.2.0 — 2026-12-29
+
+- The package is renamed from `a2a-langgraph` to `langgraph`, and its repository is now
+  <https://github.com/jeremiepas/langgraph>. A project that depends on it changes the name in its
+  `build-depends`; the modules are the same.
+- The reference documentation moves from `README.md` to one page per layer under `docs/`.
+- Add the task planner, the superstep loop, interrupts, replay and the state operations (`LangGraph.Pregel.*`).
+- Pause the step of the runner when a task fails with an empty `GraphInterrupt`, as a breakpoint inside a subgraph does.
+- Add the stream modes and the stream transformers (`LangGraph.Stream.*`, `LangGraph.Prebuilt.ToolCall`).
+
+## 0.1.1.0
+
 - Add the shared engine types, the run configuration, the retry policy and the cache key.
 - Add channels, the channel declaration, checkpoint building and channel errors.
-- Add the state graph type hierarchy, the message state and the prebuilt agent types.
+- Add the node layer: node input and output, the channel writes and sends, conditional edges (`LangGraph.Graph.Branch`), the functional API (`LangGraph.Func`: tasks, entrypoints and `Final`) and the node timeout (`LangGraph.Pregel.*`).
+- Add the task runner, the background executor, the scratchpad, the managed values and graph validation (`LangGraph.Pregel.Runner`, `LangGraph.Pregel.Executor`, `LangGraph.Scratchpad`, `LangGraph.Managed.*`, `LangGraph.Pregel.Validate`). A submitted action (`submitAsync`) always runs unmasked, whatever the mask state of the caller.
 
 ## 0.1.0.0
 
