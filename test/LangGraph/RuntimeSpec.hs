@@ -88,7 +88,7 @@ spec = describe "LangGraph.Runtime declarations" $ do
     runtimePrevious cleared `shouldBe` Just (Aeson.Number 1)
     runtimeContext replaced `shouldBe` Just (Aeson.String "abc")
     runtimePrevious replaced `shouldBe` Just (Aeson.Number 2)
-  it "a node reads the run-scoped context, writer and execution info from the configuration" $ do
+  it "a body reads the run-scoped context, writer and execution info from a configuration (the graph run is in RunSpec)" $ do
     written <- newIORef []
     let runtime = defaultRuntime
           { runtimeContext = Just (Aeson.String "ctx")

@@ -11,14 +11,28 @@
 -- cannot leave @__end__@ or enter @__start__@, and an unknown source or
 -- target is refused at the call. Compile refuses a graph with no entry point,
 -- an unknown endpoint, an interrupt on an unknown node or a node without a
--- body, and returns a runnable graph; a compiled builder accepts no change.
---
--- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
+-- body, and returns the compiled graph; a compiled builder accepts no change.
+-- "LangGraph.Graph.Run" turns the compiled graph into a 'LangGraph.Pregel.Pregel'
+-- graph and runs it.
 module LangGraph.Graph.State
   ( NodeBody
   -- ^ The body of a node: it reads the state and returns a partial update.
+  , TaskContext (..)
+  -- ^ What a node body sees of its task: the run configuration and the @Send@ argument.
+  , TaskOutput (..)
+  -- ^ What a task body returns: the partial update and the routes it asks for.
+  , Route (..)
+  -- ^ A target a routing function or a task asks for: a node or a @Send@ to a node.
+  , FanoutSpec (..)
+  -- ^ A conditional edge whose routing function may return @Send@ routes.
   , StateNode (..)
   -- ^ A registered node: an optional body and its per-node policies.
+  , stateNodeTask
+  -- ^ A node whose body reads its task and may route.
+  , addFanoutEdges
+  -- ^ Add a conditional edge whose routes may be @Send@ packets.
+  , graphFanouts
+  -- ^ Read the fan-out edges as (source, edge) pairs in insertion order.
   , NodeDefaults (..)
   -- ^ The builder-wide policies applied to nodes that leave one unset.
   , StateGraph
@@ -125,6 +139,8 @@ module LangGraph.Graph.State
 
 import Data.Aeson (Value (Null))
 import Data.Maybe (isJust)
+import LangGraph.Types (RunConfig)
+import LangGraph.Types.Config (defaultRunConfig)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import LangGraph.Channels.Declare (StateSpec, assembleState, stepChannels)
@@ -142,10 +158,51 @@ import LangGraph.Types (CachePolicy, Command (..), GraphError, RetryPolicy, Time
 -- | The body of a node: it reads the state and returns a partial update as JSON.
 type NodeBody s = s -> IO Value
 
+-- | What a node body sees of the task it runs in: the run configuration, which
+--   carries the runtime ('LangGraph.Runtime.runtimeFromConfig'), and the
+--   argument of the @Send@ that made the task, absent for a task a channel
+--   triggered.
+data TaskContext = TaskContext
+  { -- | The configuration of the run, holding the runtime.
+    taskConfig :: RunConfig
+  , -- | The argument of the @Send@ of this task.
+    taskSend :: Maybe Value
+  }
+
+-- | A target asked for by a routing function or a task.
+data Route
+  = -- | Run a node, or end the run for @__end__@, in the next step.
+    RouteTo Text
+  | -- | Run a node in the next step with this argument, as a @Send@.
+    RouteSend Text Value
+  deriving stock (Eq, Show)
+
+-- | What a task body returns: the partial update as JSON, written to the
+--   state, and the routes it asks for, taken as well as the edges leaving the
+--   node (the @goto@ of a command).
+data TaskOutput = TaskOutput
+  { -- | The partial update; @null@ writes nothing.
+    outUpdate :: Value
+  , -- | The routes asked for by the task.
+    outRoutes :: [Route]
+  }
+
+-- | A conditional edge whose routing function returns routes, so that it may
+--   send one task per item with its own argument. It cannot have a path map.
+data FanoutSpec s = FanoutSpec
+  { -- | The name of the edge, unique on its source with the branch names.
+    fanoutName :: Text
+  , -- | The routing function.
+    fanoutRoute :: s -> IO [Route]
+  }
+
 -- | A registered node: an optional body and its per-node policies.
 data StateNode s = StateNode
   { -- | The body of the node, absent until it is set.
     nodeBody :: Maybe (NodeBody s)
+  , -- | The body that reads its task and may route; when present a run uses it
+    --   in place of 'nodeBody'.
+    nodeTaskBody :: Maybe (TaskContext -> s -> IO TaskOutput)
   , -- | The retry policy of the node, or the builder default when absent.
     nodeRetry :: Maybe RetryPolicy
   , -- | The cache policy of the node, or the builder default when absent.
@@ -173,6 +230,7 @@ data StateGraph s u c = StateGraph
   , sgEdges :: [(Text, Text)]
   , sgJoins :: [([Text], Text)]
   , sgBranches :: [(Text, BranchSpec s)]
+  , sgFanouts :: [(Text, FanoutSpec s)]
   , sgCompiled :: Bool
   }
 
@@ -266,15 +324,29 @@ noDefaults = NodeDefaults Nothing Nothing Nothing
 
 -- | A node with a body and no policy.
 stateNode :: NodeBody s -> StateNode s
-stateNode body = StateNode (Just body) Nothing Nothing Nothing
+stateNode body = StateNode (Just body) Nothing Nothing Nothing Nothing
+
+-- | A node whose body reads its task (the run configuration and the @Send@
+--   argument) and returns an update with the routes it asks for. It has no
+--   policy. Run without a graph, its 'nodeBody' reads the default
+--   configuration and ignores the routes.
+stateNodeTask :: (TaskContext -> s -> IO TaskOutput) -> StateNode s
+stateNodeTask body =
+  StateNode
+    { nodeBody = Just (fmap outUpdate . body (TaskContext defaultRunConfig Nothing))
+    , nodeTaskBody = Just body
+    , nodeRetry = Nothing
+    , nodeCache = Nothing
+    , nodeTimeout = Nothing
+    }
 
 -- | A node with no body and no policy.
 deferredNode :: StateNode s
-deferredNode = StateNode Nothing Nothing Nothing Nothing
+deferredNode = StateNode Nothing Nothing Nothing Nothing Nothing
 
 -- | Create a builder from a schema: no node and no default policy.
 newStateGraph :: GraphSchema s u c -> StateGraph s u c
-newStateGraph schema = StateGraph schema [] noDefaults [] [] [] False
+newStateGraph schema = StateGraph schema [] noDefaults [] [] [] [] False
 
 -- | Set the builder defaults; they are applied to every node that leaves a
 --   policy unset when the graph is compiled.
@@ -313,14 +385,14 @@ addNode name node g = do
 --   the given node are kept and its body is dropped. Compile refuses the
 --   graph while the body is missing.
 addDeferredNode :: Text -> StateNode s -> StateGraph s u c -> Either StateGraphError (StateGraph s u c)
-addDeferredNode name node = addNode name node {nodeBody = Nothing}
+addDeferredNode name node = addNode name node {nodeBody = Nothing, nodeTaskBody = Nothing}
 
 -- | Set the body of a registered node, failing when the node is unknown.
 setNode :: Text -> NodeBody s -> StateGraph s u c -> Either StateGraphError (StateGraph s u c)
 setNode name body g
   | sgCompiled g = Left AlreadyCompiled
   | isJust (lookup name (sgNodes g)) =
-      pure g {sgNodes = [(n, if n == name then x {nodeBody = Just body} else x) | (n, x) <- sgNodes g]}
+      pure g {sgNodes = [(n, if n == name then x {nodeBody = Just body, nodeTaskBody = Nothing} else x) | (n, x) <- sgNodes g]}
   | otherwise = Left (UnknownNode name)
 
 -- | Read the schema of a builder.
@@ -407,10 +479,32 @@ addConditionalEdges source b g = do
   checkOpen g
   if source == endNode then Left EdgeFromEnd else Right ()
   if source == startNode || isJust (lookup source (sgNodes g)) then Right () else Left (UnknownNode source)
-  if any (\(s, x) -> s == source && branchName x == branchName b) (sgBranches g)
-    then Left (DuplicateBranch (branchName b) source)
-    else Right ()
+  checkBranchName source (branchName b) g
   pure g {sgBranches = sgBranches g ++ [(source, b)]}
+
+-- | Refuse a branch name already used on a source by a branch or a fan-out edge.
+checkBranchName :: Text -> Text -> StateGraph s u c -> Either StateGraphError ()
+checkBranchName source name g
+  | any (\(s, x) -> s == source && branchName x == name) (sgBranches g)
+      || any (\(s, x) -> s == source && fanoutName x == name) (sgFanouts g) =
+      Left (DuplicateBranch name source)
+  | otherwise = Right ()
+
+-- | Add a conditional edge whose routing function returns routes, so that it
+--   can send one task per item, each with its own argument (the @v2@ tool
+--   route). The source rules and the unique name are those of
+--   'addConditionalEdges'; a routed node that does not exist fails the run.
+addFanoutEdges :: Text -> FanoutSpec s -> StateGraph s u c -> Either StateGraphError (StateGraph s u c)
+addFanoutEdges source f g = do
+  checkOpen g
+  if source == endNode then Left EdgeFromEnd else Right ()
+  if source == startNode || isJust (lookup source (sgNodes g)) then Right () else Left (UnknownNode source)
+  checkBranchName source (fanoutName f) g
+  pure g {sgFanouts = sgFanouts g ++ [(source, f)]}
+
+-- | Read the fan-out edges as (source, edge) pairs in insertion order.
+graphFanouts :: StateGraph s u c -> [(Text, FanoutSpec s)]
+graphFanouts = sgFanouts
 
 -- | Add a sequence of nodes in order, with an edge from each node to the next
 --   and no edge from @__start__@. An empty sequence is refused, and a name that
@@ -466,8 +560,10 @@ checkNodeBodies g = mapM_ check (sgNodes g)
     check (n, x) = maybe (Left (NodeWithoutBody n)) (const (Right ())) (nodeBody x)
 
 -- | Validate a builder before compile, given the nodes named by the
---   interrupt lists. It refuses, in this order: an edge, join or branch whose
---   source or target is unknown (naming it), a graph with no edge, join or
+--   interrupt lists. It refuses, in this order: an edge or join whose source or
+--   target is unknown, or a branch whose source is unknown (naming it; the
+--   targets of a branch with no path map are not known before the run), a
+--   graph with no edge, join or
 --   branch leaving @__start__@, a path map naming an unknown target, an
 --   interrupt on an unknown node (naming it) and a node without a body.
 validateGraph :: [Text] -> StateGraph s u c -> Either StateGraphError ()
@@ -475,12 +571,14 @@ validateGraph interrupts g = do
   mapM_ (\(s, t) -> endpoints [s] t) (sgEdges g)
   mapM_ (uncurry endpoints) (sgJoins g)
   mapM_ (\(s, _) -> endpoints [s] endNode) (sgBranches g)
+  mapM_ (\(s, _) -> endpoints [s] endNode) (sgFanouts g)
   if startNode `elem` sources then Right () else Left MissingEntryPoint
   checkBranchTargets g
   mapM_ (\n -> if isJust (lookup n (sgNodes g)) then Right () else Left (UnknownInterruptNode n)) interrupts
   checkNodeBodies g
   where
-    sources = map fst (sgEdges g) ++ concatMap fst (sgJoins g) ++ map fst (sgBranches g)
+    sources =
+      map fst (sgEdges g) ++ concatMap fst (sgJoins g) ++ map fst (sgBranches g) ++ map fst (sgFanouts g)
     endpoints ss t = do
       mapM_ (\n -> known n startNode) ss
       known t endNode
@@ -540,6 +638,8 @@ data CompiledGraph s u c = CompiledGraph
     cgNodes :: [(Text, CompiledNode s)]
   , -- | The compiled conditional edges.
     cgBranches :: [CompiledBranch s]
+  , -- | The fan-out edges, with their sources.
+    cgFanouts :: [(Text, FanoutSpec s)]
   , -- | The barrier channels, one per join, with the sources each waits for.
     cgBarriers :: [(Text, [Text])]
   }
@@ -577,6 +677,7 @@ compileGraph interrupts g = do
           [ CompiledBranch s (branchChannel s (branchName b)) (targets b) b
           | (s, b) <- sgBranches g
           ]
+      , cgFanouts = sgFanouts g
       , cgBarriers = [(joinChannel ss t, ss) | (ss, t) <- sgJoins g]
       }
   where

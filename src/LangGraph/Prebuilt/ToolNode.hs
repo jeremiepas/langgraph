@@ -48,7 +48,15 @@ module LangGraph.Prebuilt.ToolNode
   ) where
 
 import Control.Concurrent.Async (mapConcurrently)
-import Control.Exception (Exception, throwIO)
+import Control.Exception
+  ( Exception
+  , SomeAsyncException
+  , SomeException (..)
+  , displayException
+  , fromException
+  , throwIO
+  , try
+  )
 import Data.Aeson (Value (..))
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Key
@@ -56,8 +64,9 @@ import Data.Aeson.KeyMap qualified as KeyMap
 import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (toList)
 import Data.List (find)
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Text (Text)
+import Data.Typeable (typeOf)
 import Data.Text qualified as Text
 import Data.Text.Encoding qualified as TextEncoding
 import Data.Vector qualified as V
@@ -164,6 +173,9 @@ data ToolNodeInput
     InputState Value
   | -- | A list of tool calls given directly.
     InputToolCalls [ToolCall]
+  | -- | Tool calls given directly together with the state they run in, as a
+    --   task of the @v2@ agent route receives one call and the state.
+    InputToolCallsWithState [ToolCall] Value
 
 -- | Whether the output is a list or a mapping under the messages key.
 data InputShape
@@ -206,6 +218,7 @@ instance Exception ToolFailureException
 parseToolNodeInput :: Text -> ToolNodeInput -> Either Text ParsedInput
 parseToolNodeInput key input = case input of
   InputToolCalls calls -> Right (ParsedInput ShapeMapping calls Nothing)
+  InputToolCallsWithState calls state -> Right (ParsedInput ShapeMapping calls (Just state))
   InputMessages messages -> do
     calls <- callsOf messages
     Right (ParsedInput ShapeList calls (Just (Array (V.fromList (map messageToValue messages)))))
@@ -234,6 +247,7 @@ parseToolNodeInput key input = case input of
 toolsCondition :: Text -> ToolNodeInput -> Either Text Text
 toolsCondition key input = case input of
   InputToolCalls _ -> Left "No messages found in input state to tool_edge: a list of tool calls has no last message"
+  InputToolCallsWithState _ _ -> Left "No messages found in input state to tool_edge: a list of tool calls has no last message"
   InputMessages messages -> route messages
   InputMapping value -> fromObject value
   InputState value -> fromObject value
@@ -317,12 +331,18 @@ runCall node runtime state call = case find ((== toolCallName call) . toolName) 
             , toolContextCallId = callId
             }
     injected <- either (throwIO . ToolNodeError) pure (injectArguments tool context (toolCallArgs call))
-    outcome <- toolCall tool context injected
-    case outcome of
-      Left failure -> case failureText (toolNodeErrors node) (toolName tool) (toolCallArgs call) failure of
+    -- a tool that throws is a raised failure too: it is answered when the
+    -- policy catches its kind, and otherwise the exception itself propagates
+    attempt <- try (toolCall tool context injected)
+    case attempt of
+      Left e
+        | isJust (fromException e :: Maybe SomeAsyncException) -> throwIO e
+        | Just text <- caught tool (raised e) -> pure [errorMessage callId (toolName tool) text]
+        | otherwise -> throwIO (e :: SomeException)
+      Right (Left failure) -> case caught tool failure of
         Just text -> pure [errorMessage callId (toolName tool) text]
         Nothing -> throwIO (ToolFailureException (toolName tool) failure)
-      Right result -> case result of
+      Right (Right result) -> case result of
         ToolText text -> pure [successMessage callId (toolName tool) text]
         ToolJson (String text) -> pure [successMessage callId (toolName tool) text]
         ToolJson value -> pure [successMessage callId (toolName tool) (encodeText value)]
@@ -331,6 +351,10 @@ runCall node runtime state call = case find ((== toolCallName call) . toolName) 
   where
     key = toolNodeMessagesKey node
     callId = fromMaybe "" (toolCallId call)
+    caught tool = failureText (toolNodeErrors node) (toolName tool) (toolCallArgs call)
+    -- an exception a tool threw, as the failure its type names
+    raised :: SomeException -> ToolFailure
+    raised (SomeException e) = ToolRaised (Text.pack (show (typeOf e))) (Text.pack (displayException e))
 
 -- | Fill in the injected arguments of a tool. The injected parameters are first
 -- removed from the model's arguments, so a model-supplied value never survives;

@@ -8,7 +8,11 @@ breaks, `C` when something is added and `D` for a fix.
 
 - Add the state graph builder, the declared state schema, the message state, the runtime and the
   prebuilt tool-calling agent (`LangGraph.Graph.*`, `LangGraph.Runtime`, `LangGraph.Prebuilt.*`),
-  documented in `docs/state-graph.md`.
+  documented in `docs/state-graph.md`. `LangGraph.Graph.Run` compiles a state graph to a Pregel
+  graph and runs it.
+- `LangGraph.Types.RunConfig` gains a field, `configRuntime`. This breaks a caller that builds a
+  `RunConfig` with a positional or a full record literal; start from `defaultRunConfig` and update
+  the fields instead.
 
 ## 0.1.2.0 — 2026-12-29
 

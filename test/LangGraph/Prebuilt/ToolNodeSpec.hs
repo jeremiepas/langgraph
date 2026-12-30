@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module LangGraph.Prebuilt.ToolNodeSpec (spec) where
 
-import Control.Exception (try)
+import Control.Exception (ErrorCall (..), throwIO, try)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Aeson (Value (..), object, (.=))
 import Data.Aeson.Key qualified as Key
@@ -128,6 +128,32 @@ spec = describe "LangGraph.Prebuilt.ToolNode" $ do
     messageText (outs !! 1) `shouldSatisfy` Text.isInfixOf "ToolException(bang)"
     messageText (outs !! 2) `shouldSatisfy` Text.isInfixOf "bad arg"
     messageText (outs !! 2) `shouldSatisfy` Text.isInfixOf "tool1"
+  it "a tool that really throws is caught by the policies that catch its type" $ do
+    let throwing = (fooTool "tool1") {toolCall = \_ _ -> throwIO (ErrorCall "kaboom")}
+        run policy =
+          runToolNode
+            (mkToolNode [throwing]) {toolNodeErrors = policy}
+            defaultRuntime
+            (InputMessages [assistant [("t", "tool1")]])
+    -- by default the exception itself propagates
+    byDefault <- try (run defaultToolErrors)
+    byDefault `shouldBe` Left (ErrorCall "kaboom")
+    -- every catching policy answers with an error message carrying the call identifier
+    caughtAll <- run ToolErrorsAll >>= single . toMessages
+    messageText caughtAll `shouldSatisfy` Text.isInfixOf "kaboom"
+    messageToolCallId caughtAll `shouldBe` Just "t"
+    messageStatus caughtAll `shouldBe` Just MessageStatusError
+    fixed <- run (ToolErrorsText "fixed") >>= single . toMessages
+    messageText fixed `shouldBe` "fixed"
+    typed <- run (ToolErrorsTypes ["ErrorCall"]) >>= single . toMessages
+    messageText typed `shouldSatisfy` Text.isInfixOf "kaboom"
+    handled <- run (ToolErrorsHandler (\f -> "handled " <> Text.pack (show f))) >>= single . toMessages
+    messageText handled `shouldSatisfy` Text.isPrefixOf "handled "
+    -- a type that was not raised, and no policy, let the exception through
+    other <- try (run (ToolErrorsTypes ["KeyError"]))
+    other `shouldBe` Left (ErrorCall "kaboom")
+    none <- try (run ToolErrorsNone)
+    none `shouldBe` Left (ErrorCall "kaboom")
   it "applies the fixed text, listed types, handler and none policies" $ do
     let failing f = (fooTool "tool1") {toolCall = \_ _ -> pure (Left f)}
         run policy f =

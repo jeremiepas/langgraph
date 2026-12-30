@@ -1,26 +1,12 @@
 {-# LANGUAGE OverloadedStrings #-}
 module LangGraph.Prebuilt.AgentSpec (spec) where
 
+import Control.Concurrent.MVar (modifyMVar_, newMVar, readMVar)
 import Data.Aeson (Value (..), object, (.=))
-import qualified Data.Aeson.KeyMap as KeyMap
-import Data.Foldable (toList)
 import Data.Maybe (isJust)
-import LangChain.Core.Messages (messageFromValue, messageToValue)
-import LangGraph.Channels.Declare (StateSpec, assembleState, mkStateSpec, stepChannels)
-import LangGraph.Graph.Message (MessagesState (..), MessagesUpdate (..), Role (..), messageRole, messagesState)
-import LangGraph.Graph.Schema
-  ( GraphSchema
-  , ManagedValueSpec (..)
-  , mkGraphSchema
-  , schemaStateSpec
-  , withManaged
-  , withStateCodec
-  )
-import LangGraph.Graph.State (CompiledBranch (..), CompiledGraph (..), CompiledNode (..), runBranch, wireStateNode)
-import LangGraph.Prebuilt.Tool (Tool (..), ToolResult (..), mkTool)
-import LangGraph.Types (ChannelUpdate (..))
 import Data.Text (Text)
 import qualified Data.Text as Text
+import LangChain.Core.Messages (messageToValue)
 import LangChain.Core.Messages.AI (newAIMessage)
 import LangChain.Core.Messages.Base (Content (..), emptyBaseMessage, setMessageName)
 import LangChain.Core.Messages.Human (HumanMessage (..))
@@ -28,12 +14,29 @@ import LangChain.Core.Messages.Tool (ToolMessage (..))
 import LangGraph.Graph.Message
   ( Message (..)
   , MessageStatus (..)
+  , Role (..)
   , ToolCall (..)
+  , messageRole
   , messageText
+  , messagesState
   )
+import LangGraph.Graph.Run (GraphResult (..))
+import LangGraph.Graph.State (CompiledGraph (..))
+import LangGraph.Graph.Schema (GraphSchema, mkGraphSchema)
+import LangGraph.Channels.Declare (mkStateSpec)
 import LangGraph.Prebuilt.Agent
-import LangGraph.Prebuilt.Model (Prompt (..), chatInvoke, mkChatModel, scriptedModel)
+import LangGraph.Prebuilt.Model
+  ( AgentState (..)
+  , AgentStateWithResponse (..)
+  , Prompt (..)
+  , chatInvoke
+  , mkChatModel
+  , scriptedModel
+  )
+import LangGraph.Prebuilt.Tool (InjectedArg (..), Tool (..), ToolContext (..), ToolResult (..), mkTool)
 import LangGraph.Runtime (defaultRuntime)
+import LangGraph.Store.Base (Store (..))
+import LangGraph.Types (Command (..), Goto (..), Runtime (..))
 import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldReturn, shouldSatisfy, shouldThrow)
 
 human :: Text -> Message
@@ -49,24 +52,6 @@ toolResult :: Text -> Message
 toolResult i =
   MessageTool (ToolMessage (emptyBaseMessage (TextContent "ok")) i Nothing MessageSuccess)
 
--- | The messages schema with the remaining-steps managed field and a codec.
-agentSchemaOk :: GraphSchema MessagesState MessagesUpdate ()
-agentSchemaOk =
-  withStateCodec
-    (\(MessagesState ms) -> object ["messages" .= map messageToValue ms])
-    decodeUpdate
-    (withManaged "remaining_steps" RemainingStepsSpec messagesState)
-  where
-    decodeUpdate v = case v of
-      Object o -> case KeyMap.lookup "messages" o of
-        Just (Array xs) ->
-          maybe
-            (Left "bad message")
-            (Right . MessagesUpdate . Just . (: []) . ChannelUpdateValue)
-            (mapM messageFromValue (toList xs))
-        _ -> Right (MessagesUpdate Nothing)
-      _ -> Left "not an object"
-
 -- | A schema that declares no field at all.
 emptySchema :: GraphSchema () () ()
 emptySchema = mkGraphSchema (mkStateSpec () []) []
@@ -75,43 +60,40 @@ emptySchema = mkGraphSchema (mkStateSpec () []) []
 refused :: Either AgentError a -> IO Text
 refused = either (\(AgentError m) -> pure m) (const (expectationFailure "expected an error" >> fail "none"))
 
--- | The state after a human message was written.
-startWith :: Text -> IO (StateSpec MessagesState MessagesUpdate)
-startWith t =
-  either (fail . show) (pure . fst) $
-    stepChannels (schemaStateSpec agentSchemaOk) (MessagesUpdate (Just [ChannelUpdateValue [human t]]))
+-- | The input of a run: the given messages as an update of the state.
+inputOf :: [Message] -> Value
+inputOf ms = object ["messages" .= map messageToValue ms]
 
--- | Run the compiled @agent@ node on a state spec and read the final state.
-runAgentNode
-  :: CompiledGraph MessagesState MessagesUpdate ()
-  -> StateSpec MessagesState MessagesUpdate
-  -> IO MessagesState
-runAgentNode cg sp = case lookup "agent" (cgNodes cg) >>= wireStateNode agentSchemaOk . cnNode of
-  Nothing -> fail "no agent node"
-  Just wired -> wired sp >>= either (fail . show) (pure . assembleState . fst)
+-- | Compile and run an agent in a fresh thread.
+runWith :: AgentOptions s u c -> [Message] -> IO s
+runWith opts ms = do
+  ca <- either (fail . show) pure (compileAgent opts)
+  graphState <$> runAgent "thread" ca (inputOf ms)
 
--- | The tests of the agent builder, prompt assembly and the chat-history check.
+-- | The tests of the agent builder, prompt assembly and the chat-history check,
+-- and the runs of the compiled agent.
 spec :: Spec
 spec = describe "LangGraph.Prebuilt.Agent" $ do
   it "no prompt and no tools" $ do
     let model = scriptedModel (\ms -> ai (messageText (last ms)) [])
-        opts = agentOptions model [] agentSchemaOk messagesStateMessages
-    cg <- either (fail . show) pure (createReactAgent opts)
+    cg <- either (fail . show) pure (createReactAgent (agentStateOptions model []))
     map fst (cgNodes cg) `shouldBe` ["agent"]
-    start <- startWith "hi?"
-    MessagesState final <- runAgentNode cg start
+    final <- agentMessages <$> runWith (agentStateOptions model []) [human "hi?"]
     map messageText final `shouldBe` ["hi?", "hi?"]
     map messageRole final `shouldBe` [Human, Assistant]
+  it "message-like input is accepted by a run" $ do
+    let model = scriptedModel (\ms -> ai (messageText (last ms)) [])
+    ca <- either (fail . show) pure (compileAgent (agentStateOptions model []))
+    result <- runAgent "pair" ca (object ["messages" .= [["user", "hi?" :: Text]]])
+    map messageText (agentMessages (graphState result)) `shouldBe` ["hi?", "hi?"]
   it "a text prompt feeds the agent node" $ do
     let model = scriptedModel (\ms -> ai (Text.intercalate "-" (map messageText ms)) [])
-        opts = (agentOptions model [] agentSchemaOk messagesStateMessages) {agentPrompt = Just (PromptText "Foo")}
-    cg <- either (fail . show) pure (createReactAgent opts)
-    start <- startWith "hi?"
-    MessagesState final <- runAgentNode cg start
+        opts = (agentStateOptions model []) {agentPrompt = Just (PromptText "Foo")}
+    final <- agentMessages <$> runWith opts [human "hi?"]
     map messageText final `shouldBe` ["hi?", "Foo-hi?"]
   it "a response format requires structured_response" $ do
     let model = scriptedModel (const (ai "x" []))
-        opts = (agentOptions model [] agentSchemaOk messagesStateMessages) {agentResponseFormat = Just (object [])}
+        opts = (agentStateOptions model []) {agentResponseFormat = Just (object [])}
     refused (createReactAgent opts) >>= (`shouldSatisfy` Text.isInfixOf "structured_response")
   it "an error names each missing state key" $ do
     let model = scriptedModel (const (ai "x" []))
@@ -119,7 +101,7 @@ spec = describe "LangGraph.Prebuilt.Agent" $ do
     msg `shouldSatisfy` Text.isInfixOf "messages"
     msg `shouldSatisfy` Text.isInfixOf "remaining_steps"
     msg `shouldSatisfy` (not . Text.isInfixOf "structured_response")
-    only <- refused (createReactAgent (agentOptions model [] messagesState messagesStateMessages))
+    only <- refused (createReactAgent (agentOptions model [] messagesState (const [])))
     only `shouldSatisfy` Text.isInfixOf "remaining_steps"
     only `shouldSatisfy` (not . Text.isInfixOf "\"messages\"")
   it "a text prompt becomes a system message" $ do
@@ -143,6 +125,10 @@ spec = describe "LangGraph.Prebuilt.Agent" $ do
     chatHistoryError history `shouldSatisfy` maybe False ("c1" `Text.isInfixOf`)
     validateChatHistory history `shouldThrow` \(AgentError m) -> "c1" `Text.isInfixOf` m
     modelInput Nothing history `shouldThrow` \(AgentError _) -> True
+  it "a run refuses a history with an unmatched tool call" $ do
+    let model = scriptedModel (const (ai "x" []))
+    runWith (agentStateOptions model []) [human "hi", ai "" [call "c1"]]
+      `shouldThrow` \(AgentError m) -> "c1" `Text.isInfixOf` m
   it "a history with every result passes" $ do
     let history = [ai "" [call "c1"], toolResult "c1"]
     chatHistoryError history `shouldSatisfy` not . isJust
@@ -151,116 +137,132 @@ spec = describe "LangGraph.Prebuilt.Agent" $ do
     let history = [ai "" (map call ["a1", "a2", "a3", "a4"])]
     chatHistoryError history `shouldSatisfy` maybe False (\m -> "a3" `Text.isInfixOf` m && not ("a4" `Text.isInfixOf` m))
   describe "the tool-calling loop" $ do
-    let echoTool name direct =
-          (mkTool name "echo" (object []) [] (\_ _ -> pure (Right (ToolText (name <> "-out")))))
+    let callOf n i = ToolCall (Just i) n (object []) (Just "tool_call")
+        -- a tool that counts its runs
+        counting counter name direct =
+          (mkTool name "echo" (object []) [] (\_ _ -> modifyMVar_ counter (pure . (+ 1)) >> pure (Right (ToolText (name <> "-out")))))
             { toolReturnDirect = direct
             }
-        callOf n i = ToolCall (Just i) n (object []) (Just "tool_call")
-        model = scriptedModel (const (ai "x" []))
-        build version tools =
-          either (fail . show) pure $
-            createReactAgent ((agentOptions model tools agentSchemaOk messagesStateMessages) {agentVersion = version})
-        stateOf ms =
-          either (fail . show) (pure . fst) $
-            stepChannels (schemaStateSpec agentSchemaOk) (MessagesUpdate (Just [ChannelUpdateValue ms]))
-        routeOf cg src ms = do
-          sp <- stateOf ms
-          case [cbSpec b | b <- cgBranches cg, cbSource b == src] of
-            [b] -> runBranch b (assembleState sp) >>= either (fail . show) pure
-            _ -> fail "no branch"
-        runNode cg name ms = do
-          sp <- stateOf ms
-          case lookup name (cgNodes cg) >>= wireStateNode agentSchemaOk . cnNode of
-            Nothing -> fail "no node"
-            Just wired -> wired sp >>= either (fail . show) (pure . assembleState . fst)
-        calls2 = [human "go", ai "" [callOf "tool1" "c1", callOf "tool2" "c2"]]
-    it "the v2 route schedules one task per tool call" $ do
-      cg <- build "v2" [echoTool "tool1" False, echoTool "tool2" False]
-      map fst (cgNodes cg) `shouldBe` ["agent", "tools"]
-      routeOf cg "agent" calls2 `shouldReturn` ["tools", "tools"]
-    it "the v1 route schedules the tool node once" $ do
-      cg <- build "v1" [echoTool "tool1" False, echoTool "tool2" False]
-      routeOf cg "agent" calls2 `shouldReturn` ["tools"]
+        -- the model asks for both tools once, then answers
+        twoCalls =
+          scriptedModel $ \ms -> case last ms of
+            m | messageRole m == Human -> ai "" [callOf "tool1" "c1", callOf "tool2" "c2"]
+            _ -> ai "done" []
+        withVersion version tools = (agentStateOptions twoCalls tools) {agentVersion = version}
+    it "the v2 route runs every tool exactly once" $ do
+      c1 <- newMVar (0 :: Int)
+      c2 <- newMVar (0 :: Int)
+      final <- agentMessages <$> runWith (withVersion "v2" [counting c1 "tool1" False, counting c2 "tool2" False]) [human "go"]
+      readMVar c1 `shouldReturn` 1
+      readMVar c2 `shouldReturn` 1
+      map messageText final `shouldBe` ["go", "", "tool1-out", "tool2-out", "done"]
+    it "the v1 route runs every tool exactly once" $ do
+      c1 <- newMVar (0 :: Int)
+      c2 <- newMVar (0 :: Int)
+      final <- agentMessages <$> runWith (withVersion "v1" [counting c1 "tool1" False, counting c2 "tool2" False]) [human "go"]
+      readMVar c1 `shouldReturn` 1
+      readMVar c2 `shouldReturn` 1
+      map messageText final `shouldBe` ["go", "", "tool1-out", "tool2-out", "done"]
     it "a plain answer ends the run" $ do
-      cg <- build "v2" [echoTool "tool1" False]
-      routeOf cg "agent" [human "go", ai "done" []] `shouldReturn` ["__end__"]
-    it "the tool node answers every call in call order and loops back" $ do
-      cg <- build "v1" [echoTool "tool1" False, echoTool "tool2" False]
-      MessagesState out <- runNode cg "tools" calls2
-      map messageText out `shouldBe` ["go", "", "tool1-out", "tool2-out"]
-      cgStartWrites cg `shouldBe` ["branch:to:agent"]
-      (cnWrites <$> lookup "tools" (cgNodes cg)) `shouldBe` Just ["branch:to:agent"]
+      c1 <- newMVar (0 :: Int)
+      let model = scriptedModel (const (ai "done" []))
+      final <- agentMessages <$> runWith (agentStateOptions model [counting c1 "tool1" False]) [human "go"]
+      map messageText final `shouldBe` ["go", "done"]
+      readMVar c1 `shouldReturn` 0
     it "a tool that returns directly ends the run" $ do
-      cg <- build "v2" [echoTool "tool1" True, echoTool "tool2" False]
-      let named n i t = MessageTool (ToolMessage (setMessageName (Just n) (emptyBaseMessage (TextContent t))) i Nothing MessageSuccess)
-      routeOf cg "tools" (calls2 ++ [named "tool1" "c1" "o"]) `shouldReturn` ["__end__"]
-      routeOf cg "tools" (calls2 ++ [named "tool2" "c2" "o"]) `shouldReturn` ["agent"]
+      c1 <- newMVar (0 :: Int)
+      let model = scriptedModel (const (ai "" [callOf "tool1" "c1"]))
+      final <- agentMessages <$> runWith (agentStateOptions model [counting c1 "tool1" True]) [human "go"]
+      map messageText final `shouldBe` ["go", "", "tool1-out"]
+      readMVar c1 `shouldReturn` 1
+    it "a tool that is not direct loops back to the model" $ do
+      c1 <- newMVar (0 :: Int)
+      let model =
+            scriptedModel $ \ms -> if length ms > 1 then ai "back" [] else ai "" [callOf "tool1" "c1"]
+      final <- agentMessages <$> runWith (agentStateOptions model [counting c1 "tool1" False]) [human "go"]
+      map messageText final `shouldBe` ["go", "", "tool1-out", "back"]
     it "hooks run before and after the model" $ do
-      let hook = const (pure (object []))
+      let hook name _ = pure (object ["messages" .= [["system", name :: Text]]])
+          model = scriptedModel (const (ai "x" []))
           opts =
-            (agentOptions model [echoTool "tool1" False] agentSchemaOk messagesStateMessages)
-              { agentPreModelHook = Just hook
-              , agentPostModelHook = Just hook
+            (agentStateOptions model [])
+              { agentPreModelHook = Just (hook "pre")
+              , agentPostModelHook = Just (hook "post")
               }
-      cg <- either (fail . show) pure (createReactAgent opts)
-      map fst (cgNodes cg) `shouldBe` ["agent", "pre_model_hook", "post_model_hook", "tools"]
-      cgStartWrites cg `shouldBe` ["branch:to:pre_model_hook"]
-      map cbSource (cgBranches cg) `shouldBe` ["post_model_hook"]
-      (cnWrites <$> lookup "tools" (cgNodes cg)) `shouldBe` Just ["branch:to:pre_model_hook"]
+      final <- agentMessages <$> runWith opts [human "hi"]
+      map messageText final `shouldBe` ["hi", "pre", "x", "post"]
     it "an unsupported version is refused" $ do
-      msg <- refused (createReactAgent ((agentOptions model [] agentSchemaOk messagesStateMessages) {agentVersion = "v3"}))
+      msg <- refused (createReactAgent ((agentStateOptions twoCalls []) {agentVersion = "v3"}))
       msg `shouldSatisfy` Text.isInfixOf "v1"
       msg `shouldSatisfy` Text.isInfixOf "v2"
+    it "a tool that declares the store receives the store the agent runs with" $ do
+      seen <- newMVar Nothing
+      let stub = Store {storeBatch = \_ -> pure (Right []), storeSupportsTTL = True, storeTTLConfig = Nothing}
+          storeTool =
+            mkTool "tool1" "reads the store" (object []) [InjectStore "store"] $ \ctx _ -> do
+              modifyMVar_ seen (\_ -> pure (Just (fmap storeSupportsTTL (toolContextStore ctx))))
+              pure (Right (ToolText "stored"))
+          model = scriptedModel $ \ms -> if length ms > 1 then ai "ok" [] else ai "" [callOf "tool1" "c1"]
+      ca <- either (fail . show) pure (compileAgent ((agentStateOptions model [storeTool]) {agentStore = Just stub}))
+      result <- runAgent "store" ca (inputOf [human "go"])
+      map messageText (agentMessages (graphState result)) `shouldBe` ["go", "", "stored", "ok"]
+      readMVar seen `shouldReturn` Just (Just True)
+    it "the model receives the store of the run" $ do
+      let stub = Store {storeBatch = \_ -> pure (Right []), storeSupportsTTL = True, storeTTLConfig = Nothing}
+          model = mkChatModel (\_ rt -> pure (ai (if isJust (runtimeStore rt) then "store" else "no store") [])) (\_ _ _ -> pure Null)
+      ca <- either (fail . show) pure (compileAgent ((agentStateOptions model []) {agentStore = Just stub}))
+      result <- runAgent "model-store" ca (inputOf [human "go"])
+      map messageText (agentMessages (graphState result)) `shouldBe` ["go", "store"]
+    it "a tool that returns a command keeps its update and its goto" $ do
+      let toolMsg =
+            MessageTool
+              (ToolMessage (setMessageName (Just "tool1") (emptyBaseMessage (TextContent "commanded"))) "c1" Nothing MessageSuccess)
+          cmd =
+            Command
+              { commandGraph = Nothing
+              , commandUpdate = Just (object ["messages" .= [messageToValue toolMsg]])
+              , commandResume = Nothing
+              , commandGoto = GotoNodes ["agent"]
+              }
+          commandTool = mkTool "tool1" "returns a command" (object []) [] (\_ _ -> pure (Right (ToolCommand cmd)))
+          model = scriptedModel $ \ms -> if length ms > 1 then ai "after" [] else ai "" [callOf "tool1" "c1"]
+      final <- agentMessages <$> runWith (agentStateOptions model [commandTool]) [human "go"]
+      map messageText final `shouldBe` ["go", "", "commanded", "after"]
   describe "limits, structured response and compile options" $ do
-    let respSchema =
-          withStateCodec
-            (\(MessagesState ms) -> object ["messages" .= map messageToValue ms])
-            decodeResp
-            ( withManaged "structured_response" RemainingStepsSpec
-                (withManaged "remaining_steps" RemainingStepsSpec messagesState)
-            )
-        decodeResp v = case v of
-          Object o -> case (KeyMap.lookup "structured_response" o, KeyMap.lookup "messages" o) of
-            (Just (Object r), _) -> case KeyMap.lookup "temperature" r of
-              Just (Number n) ->
-                Right (MessagesUpdate (Just [ChannelUpdateValue [human ("structured:" <> Text.pack (show (truncate n :: Int)))]]))
-              _ -> Left "no temperature"
-            (_, Just (Array xs)) ->
-              maybe (Left "bad message") (Right . MessagesUpdate . Just . (: []) . ChannelUpdateValue) (mapM messageFromValue (toList xs))
-            _ -> Right (MessagesUpdate Nothing)
-          _ -> Left "not an object"
-        failing = mkChatModel (\_ _ -> fail "the model must not be called") (\_ _ _ -> pure Null)
-        exchange = [human "weather?", ai "" [call "c1"], toolResult "c1", ai "sunny" []]
-        runIn schema name ms cg = do
-          sp <- either (fail . show) (pure . fst) $
-            stepChannels (schemaStateSpec schema) (MessagesUpdate (Just [ChannelUpdateValue ms]))
-          case lookup name (cgNodes cg) >>= wireStateNode schema . cnNode of
-            Nothing -> fail "no node"
-            Just wired -> wired sp >>= either (fail . show) (pure . assembleState . fst)
-    it "a structured response is stored" $ do
-      let model = mkChatModel (\_ _ -> pure (ai "sunny" [])) (\_ _ _ -> pure (object ["temperature" .= (75 :: Int)]))
-          opts = (agentOptions model [] respSchema messagesStateMessages) {agentResponseFormat = Just (object [])}
+    it "a structured response is stored in structured_response" $ do
+      let model =
+            mkChatModel
+              (\_ _ -> pure (ai "sunny" []))
+              (\_ _ _ -> pure (object ["temperature" .= (75 :: Int)]))
+          opts = agentResponseOptions model [] (object ["type" .= String "object"])
       cg <- either (fail . show) pure (createReactAgent opts)
       map fst (cgNodes cg) `shouldBe` ["agent", "generate_structured_response"]
-      MessagesState out <- runIn respSchema "generate_structured_response" exchange cg
-      length out `shouldBe` 5
-      map messageText (take 4 out) `shouldBe` map messageText exchange
-      messageText (last out) `shouldBe` "structured:75"
+      final <- runWith opts [human "weather?", ai "" [call "c1"], toolResult "c1"]
+      length (agentRespMessages final) `shouldBe` 4
+      map messageText (agentRespMessages final) `shouldBe` ["weather?", "", "ok", "sunny"]
+      agentStructuredResponse final `shouldBe` Just (object ["temperature" .= (75 :: Int)])
+    it "an agent that loops on tool calls stops with the notice at the step limit" $ do
+      c1 <- newMVar (0 :: Int)
+      let model = scriptedModel (const (ai "" [ToolCall (Just "loop") "tool1" (object []) (Just "tool_call")]))
+          tool = mkTool "tool1" "echo" (object []) [] (\_ _ -> modifyMVar_ c1 (pure . (+ 1)) >> pure (Right (ToolText "o")))
+      final <- agentMessages <$> runWith ((agentStateOptions model [tool]) {agentVersion = "v1"}) [human "loop"]
+      messageText (last final) `shouldBe` needMoreSteps
+      n <- readMVar c1
+      n `shouldSatisfy` (> 1)
     it "a state below the step limit does not call the model" $ do
-      let opts = (agentOptions failing [] agentSchemaOk messagesStateMessages) {agentRemainingSteps = const 0}
-      cg <- either (fail . show) pure (createReactAgent opts)
-      MessagesState out <- runIn agentSchemaOk "agent" [human "hi"] cg
-      map messageText out `shouldBe` ["hi", needMoreSteps]
+      let failing = mkChatModel (\_ _ -> fail "the model must not be called") (\_ _ _ -> pure Null)
+          opts = (agentStateOptions failing []) {agentStepsLeft = const 0}
+      final <- agentMessages <$> runWith opts [human "hi"]
+      map messageText final `shouldBe` ["hi", needMoreSteps]
     it "a reply with tool calls on the last step is replaced by the notice" $ do
       let model = scriptedModel (const (ai "" [call "c1"]))
-          opts = (agentOptions model [] agentSchemaOk messagesStateMessages) {agentRemainingSteps = const 1}
-      cg <- either (fail . show) pure (createReactAgent opts)
-      MessagesState out <- runIn agentSchemaOk "agent" [human "hi"] cg
-      map messageText out `shouldBe` ["hi", needMoreSteps]
+          opts = (agentStateOptions model []) {agentStepsLeft = const 1}
+      final <- agentMessages <$> runWith opts [human "hi"]
+      map messageText final `shouldBe` ["hi", needMoreSteps]
     it "the compile options are carried and interrupts are checked" $ do
       let model = scriptedModel (const (ai "x" []))
           opts =
-            (agentOptions model [] agentSchemaOk messagesStateMessages)
+            (agentStateOptions model [])
               { agentName = Just "weather"
               , agentDebug = True
               , agentInterruptBefore = ["agent"]
@@ -273,3 +275,9 @@ spec = describe "LangGraph.Prebuilt.Agent" $ do
       isJust (caStore ca) `shouldBe` False
       msg <- refused (compileAgent opts {agentInterruptAfter = ["ghost"]})
       msg `shouldSatisfy` Text.isInfixOf "ghost"
+    it "a run pauses before an interrupted node" $ do
+      let model = scriptedModel (const (ai "x" []))
+          opts = (agentStateOptions model []) {agentInterruptBefore = ["agent"]}
+      ca <- either (fail . show) pure (compileAgent opts)
+      result <- runAgent "paused" ca (inputOf [human "hi"])
+      map messageText (agentMessages (graphState result)) `shouldBe` ["hi"]

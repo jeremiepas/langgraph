@@ -64,6 +64,14 @@ module LangGraph.Graph.Schema
   -- ^ Read a partial update record from JSON.
   , schemaDecodeContext
   -- ^ Read a context value from JSON, failing with a 'GraphError'.
+  , withRemainingSteps
+  -- ^ Declare the @remaining_steps@ managed field and how a run fills it in.
+  , schemaSetRemaining
+  -- ^ Fill the remaining-step counter of a state record.
+  , withUpdateHook
+  -- ^ Declare the hook that completes and checks an update before it is written.
+  , schemaPrepareUpdate
+  -- ^ Complete and check an update against the current state.
   ) where
 
 import Data.Aeson (Value)
@@ -134,6 +142,8 @@ data GraphSchema s u c = GraphSchema
   , gsContext :: ContextSpec c
   , gsEncodeState :: s -> Value
   , gsDecodeUpdate :: Value -> Either Text u
+  , gsPrepare :: s -> Value -> IO (Either Text Value)
+  , gsRemaining :: Int -> s -> s
   }
 
 -- | A refused schema declaration.
@@ -173,6 +183,8 @@ mkGraphSchema spec infos =
   GraphSchema spec infos Nothing Nothing noContext
     (const Aeson.Null)
     (const (Left "no update codec declared for the schema"))
+    (\_ v -> pure (Right v))
+    (\_ st -> st)
 
 -- | Check the fields of an input or output schema: no managed field, and no
 --   channel kind that differs from the state's.
@@ -273,6 +285,30 @@ schemaContext = gsContext
 withStateCodec ::
   (s -> Value) -> (Value -> Either Text u) -> GraphSchema s u c -> GraphSchema s u c
 withStateCodec enc dec g = g { gsEncodeState = enc, gsDecodeUpdate = dec }
+
+-- | Declare the @remaining_steps@ managed field, with the function that puts
+--   the number of steps left before the recursion limit into a state record.
+--   A run calls it each time it reads the state for a task.
+withRemainingSteps :: (Int -> s -> s) -> GraphSchema s u c -> GraphSchema s u c
+withRemainingSteps set g = (withManaged "remaining_steps" RemainingStepsSpec g) { gsRemaining = set }
+
+-- | Put the number of steps left into a state record; a schema that declares
+--   no remaining-steps field leaves the record as it is.
+schemaSetRemaining :: GraphSchema s u c -> Int -> s -> s
+schemaSetRemaining = gsRemaining
+
+-- | Declare the hook that runs on the JSON update a node returned, before it
+--   is decoded and written: it receives the current state and returns the
+--   completed update, such as one with identifiers filled in, or a reason to
+--   refuse it. The default hook returns the update unchanged.
+withUpdateHook ::
+  (s -> Value -> IO (Either Text Value)) -> GraphSchema s u c -> GraphSchema s u c
+withUpdateHook hook g = g { gsPrepare = hook }
+
+-- | Complete and check a JSON update against the current state with the
+--   declared hook, failing with an 'InvalidUpdateError' when it is refused.
+schemaPrepareUpdate :: GraphSchema s u c -> s -> Value -> IO (Either GraphError Value)
+schemaPrepareUpdate g st v = either (Left . InvalidUpdateError) Right <$> gsPrepare g st v
 
 -- | Write a state record out as JSON with the declared state codec.
 schemaEncodeState :: GraphSchema s u c -> s -> Value

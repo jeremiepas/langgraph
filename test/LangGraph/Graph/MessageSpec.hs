@@ -1,8 +1,11 @@
 module LangGraph.Graph.MessageSpec (spec) where
 
-import Data.Aeson (object, (.=))
+import Data.Aeson (Value (Null), object, (.=))
+import Data.List (nub)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
+import Data.Text qualified as Text
+import LangChain.Core.Messages.System qualified as SystemModule
 import LangChain.Core.Messages.Base qualified as Base
 import LangChain.Core.Messages.Human qualified as HumanModule
 import LangChain.Core.Messages.Tool qualified as ToolModule
@@ -22,15 +25,20 @@ import LangGraph.Graph.Message
   , messageToolCallId
   , messageToolCalls
   , messageToChunk
+  , MessageLike (..)
+  , MessageUpdate (..)
   , MessagesState (..)
   , MessagesUpdate (..)
+  , addMessage
+  , addMessages
+  , addMessagesIO
   , messagesState
   )
 import LangChain.Core.Messages.AI qualified as AIModule
 import LangGraph.Channels.Declare (assembleState, stepChannels)
-import LangGraph.Graph.Schema (schemaInitial, schemaStateSpec)
+import LangGraph.Graph.Schema (schemaDecodeUpdate, schemaEncodeState, schemaInitial, schemaStateSpec)
 import LangGraph.Types qualified as GraphTypes
-import Test.Hspec (Spec, describe, it, shouldBe)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
 
 -- | The tests of the re-exported message, role, tool call and status types.
 spec :: Spec
@@ -125,6 +133,73 @@ spec = describe "LangGraph.Graph.Message" $ do
           Left err -> fail (show err)
           Right (s2, _) -> assembleState s2 `shouldBe` MessagesState [one, two]
 
+  describe "message-like values" $ do
+    it "a message-like pair becomes a message" $ do
+      result <- addMessagesIO [] [LikePair "user" (Base.TextContent "Hi")]
+      case result of
+        Right [m] -> do
+          messageRole m `shouldBe` Human
+          messageText m `shouldBe` "Hi"
+        other -> fail ("unexpected " <> show other)
+    it "an object with role, content and id becomes a message that keeps its id" $ do
+      result <- addMessagesIO [] [LikeObject (object ["role" .= ("assistant" :: Text), "content" .= ("yo" :: Text), "id" .= ("a-1" :: Text)])]
+      case result of
+        Right [m] -> do
+          messageRole m `shouldBe` Assistant
+          messageText m `shouldBe` "yo"
+          messageId m `shouldBe` Just "a-1"
+        other -> fail ("unexpected " <> show other)
+    it "a value that is not a message is refused" $ do
+      result <- addMessagesIO [] [LikeObject (object ["role" .= ("wizard" :: Text), "content" .= ("x" :: Text)])]
+      either (const True) (const False) result `shouldBe` True
+    it "a missing identifier is filled in, distinct for each merge" $ do
+      let bare = idless "no id"
+      Right first <- addMessagesIO [] [LikeMessage bare]
+      Right second <- addMessagesIO [] [LikeMessage bare]
+      let ids = map messageId (first ++ second)
+      all (maybe False (not . Text.null)) ids `shouldBe` True
+      length (nub ids) `shouldBe` 2
+    it "an identifier that is already there is kept" $ do
+      Right out <- addMessagesIO [] [LikeMessage (withId "keep" "x")]
+      map messageId out `shouldBe` [Just "keep"]
+  describe "addMessages" $ do
+    let previous = [withId "1" "Hello", withAI "2" "Hi there!"]
+    it "mixes append, replace and remove" $ do
+      let updates =
+            [ MessageUpdateMessage (withId "1" "Updated hello")
+            , MessageUpdateRemove "2"
+            , MessageUpdateMessage (withSystem "3" "New message")
+            ]
+      fmap (map messageText) (addMessages previous updates) `shouldBe` Right ["Updated hello", "New message"]
+      fmap (map messageId) (addMessages previous updates) `shouldBe` Right [Just "1", Just "3"]
+    it "refuses the removal of an unknown identifier, naming it" $ do
+      case addMessages [withId "1" "a"] [MessageUpdateRemove "2"] of
+        Left (Base.MessageError reason) -> reason `shouldSatisfy` Text.isInfixOf "'2'"
+        Right _ -> fail "expected an error"
+    it "removing the same identifier twice removes nothing more" $ do
+      fmap (map messageId) (addMessages previous [MessageUpdateRemove "1", MessageUpdateRemove "1"])
+        `shouldBe` Right [Just "2"]
+    it "a removal-all marker keeps only what follows it" $ do
+      fmap (map messageText) (addMessages previous [MessageUpdateRemoveAll, MessageUpdateMessage (withId "4" "Fresh")])
+        `shouldBe` Right ["Fresh"]
+    it "accepts an empty list on either side" $ do
+      addMessages [] [] `shouldBe` Right []
+      fmap (map messageId) (addMessages [] [MessageUpdateMessage (withId "1" "a")]) `shouldBe` Right [Just "1"]
+      fmap (map messageId) (addMessages previous []) `shouldBe` Right [Just "1", Just "2"]
+    it "accepts a single message in place of a list" $ do
+      fmap (map messageText) (addMessage [] (withId "1" "only")) `shouldBe` Right ["only"]
+    it "returns a new list and leaves its inputs unchanged" $ do
+      let updates = [MessageUpdateMessage (withId "1" "changed")]
+      _ <- pure (addMessages previous updates)
+      previous `shouldBe` [withId "1" "Hello", withAI "2" "Hi there!"]
+      updates `shouldBe` [MessageUpdateMessage (withId "1" "changed")]
+  describe "messagesState codec" $ do
+    it "is usable as it is: its update is read from message-like values" $ do
+      let decoded = schemaDecodeUpdate messagesState (object ["messages" .= [["user", "Hi" :: Text]]])
+      case decoded of
+        Right (MessagesUpdate (Just [GraphTypes.ChannelUpdateValue [m]])) -> messageText m `shouldBe` "Hi"
+        _ -> fail "the update was not read"
+      schemaEncodeState messagesState (MessagesState [withId "1" "Hi"]) `shouldSatisfy` \v -> v /= Null
   describe "re-export coverage" $ do
     it "exports the same message, role, tool call and status types as the union" $ do
       sameTypeSets (humanMessage, Human, aiCall, MessageSuccess)
@@ -156,6 +231,24 @@ sameTypeSets ::
   (Types.Message, Types.Role, Types.ToolCall, Types.MessageStatus) ->
   (Message, Role, ToolCall, MessageStatus)
 sameTypeSets = id
+
+-- | A human message with an identifier.
+withId :: Text -> Text -> Message
+withId i t = MessageHuman (HumanModule.HumanMessage (Base.setMessageId (Just i) (Base.emptyBaseMessage (Base.TextContent t))))
+
+-- | A human message with no identifier.
+idless :: Text -> Message
+idless t = MessageHuman (HumanModule.HumanMessage (Base.emptyBaseMessage (Base.TextContent t)))
+
+-- | An assistant message with an identifier.
+withAI :: Text -> Text -> Message
+withAI i t =
+  MessageAI (AIModule.newAIMessage (Base.setMessageId (Just i) (Base.emptyBaseMessage (Base.TextContent t))) [] [] Nothing)
+
+-- | A system message with an identifier.
+withSystem :: Text -> Text -> Message
+withSystem i t =
+  MessageSystem (SystemModule.SystemMessage (Base.setMessageId (Just i) (Base.emptyBaseMessage (Base.TextContent t))))
 
 -- | The human message wrapped in the union.
 humanMessage :: Message

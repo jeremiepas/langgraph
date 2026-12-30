@@ -11,7 +11,9 @@
 -- other runtime's fields when present and never erases a field with an
 -- absent one; overriding replaces the named fields exactly.
 --
--- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
+-- "LangGraph.Graph.Run" places the runtime of a run in the configuration of
+-- every task, with the context and store of the run and the execution
+-- information of the task, so a node body reads it with 'runtimeFromConfig'.
 module LangGraph.Runtime
   ( Runtime (..)
   , ExecutionInfo (..)
@@ -68,8 +70,8 @@ runtimeFromConfig config = fromMaybe fromParts (configRuntime config)
 -- | Place a run-scoped runtime in a configuration so that a node body reading
 -- 'runtimeFromConfig' sees it. The runtime is merged over the one the
 -- configuration already carries (or over the one built from its store and
--- writer), so the run-scoped fields win and absent ones erase nothing. The
--- invoke and stream entry points call this before a node body runs.
+-- writer), so the run-scoped fields win and absent ones erase nothing.
+-- 'LangGraph.Graph.Run.invokeGraph' calls this before every node body runs.
 configWithRuntime :: Runtime -> RunConfig -> RunConfig
 configWithRuntime runtime config =
   config { configRuntime = Just (mergeRuntime (runtimeFromConfig config) runtime) }

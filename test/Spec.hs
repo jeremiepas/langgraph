@@ -150,6 +150,7 @@ import LangGraph.Pregel.ValidateSpec qualified as PregelValidateSpec
 import LangGraph.Pregel.WriteSpec qualified as PregelWriteSpec
 import LangGraph.Graph.SchemaSpec qualified as GraphSchemaSpec
 import LangGraph.Graph.StateSpec qualified as GraphStateSpec
+import LangGraph.Graph.RunSpec qualified as GraphRunSpec
 import LangGraph.PrebuiltIntegrationSpec qualified as PrebuiltIntegrationSpec
 import LangGraph.Prebuilt.AgentSpec qualified as PrebuiltAgentSpec
 import LangGraph.Prebuilt.InterruptSpec qualified as PrebuiltInterruptSpec
@@ -352,6 +353,7 @@ main = hspec $ do
   PregelTaskStatusSpec.spec
   GraphSchemaSpec.spec
   GraphStateSpec.spec
+  GraphRunSpec.spec
   PrebuiltAgentSpec.spec
   PrebuiltIntegrationSpec.spec
   PrebuiltInterruptSpec.spec

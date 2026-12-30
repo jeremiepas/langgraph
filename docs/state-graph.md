@@ -1,8 +1,9 @@
 # State graphs and the prebuilt agent
 
 The state-graph layer follows `langgraph.graph` and `langgraph.prebuilt` of the Python library. A
-graph is declared from a schema, assembled with a builder, compiled into a runnable graph and run
-by the Pregel loop. No model provider is a dependency: a chat model is a record of functions.
+graph is declared from a schema, assembled with a builder, compiled with `compileGraph` and run by
+the Pregel loop through `LangGraph.Graph.Run`. No model provider is a dependency: a chat model is a
+record of functions.
 
 ## Declared graph schema (`LangGraph.Graph.Schema`)
 
@@ -41,19 +42,43 @@ schema.
   node wins). After compile, adding a node or an edge is an error and does not alter the compiled
   graph.
 
+A node body may also be a task body (`stateNodeTask`): it receives the run configuration, which holds
+the runtime, and the argument of the `Send` that made the task, and returns an update together with
+the routes it asks for. `addFanoutEdges` adds a conditional edge whose routing function returns
+routes, so it can send one task per item, each with its own argument.
+
+## Running a graph (`LangGraph.Graph.Run`)
+
+`toPregel` turns a compiled graph into a `Pregel` graph and `invokeGraph` runs it on a JSON input,
+an update of the state read with the schema's codec, and returns the final state. The whole state
+lives in one channel that applies the partial updates of the nodes to the typed channels of the
+schema, so reducers keep working and the state is checkpointed. A `__start__` task applies the input
+and takes the entry edges; every other node is triggered by its `branch:to:<node>` channel and by the
+barrier channel of each join that targets it, so nodes triggered in one step run in one superstep and
+read the same state, and a join target runs once, after every source. The conditional edges of a node
+see the state with the node's update applied. Each task runs with a run configuration that carries
+the runtime of the run (the context and store of `RunSettings` and the execution information of the
+task), which a body reads with `runtimeFromConfig`. A thread with a checkpoint continues from its
+state. When the schema declares `remaining_steps` (`withRemainingSteps`), each task sees the steps
+left before the recursion limit in it.
+
 ## Messages (`LangGraph.Graph.Message`)
 
 A `Message` has an identifier, a role (human, assistant, system, tool), content, a list of tool calls
 (identifier, name, JSON arguments) and an optional tool result identifier. A message-like value, such
 as a `(role, text)` pair or an object with `role`, `content` and optional `id`, is converted to a
-message; a message without an identifier receives a unique one when it enters the state.
+message wherever a message is accepted (`addMessagesIO`, and the `messages` key of an update of
+`messagesState`, where a pair is an item of the list); a message without an identifier receives a
+unique one when it enters the state.
 
 `addMessages` is the reducer: it appends messages with a new identifier, replaces in place those
 whose identifier exists, and removes by identifier on a removal marker (an absent identifier is an
 error naming it; a repeated removal removes nothing). A remove-all marker drops everything written
-before it in the same update. It accepts empty lists and a single message, and returns a new list.
-`MessagesState` has the single field `messages`, backed by `addMessages` with an empty initial list,
-and is usable as a builder state schema as it is.
+before it in the same update. It accepts empty lists and a single message (`addMessage`), and returns
+a new list. `MessagesState` has the single field `messages`, backed by `addMessages` with an empty
+initial list. `messagesState` is usable as a builder state schema as it is: it carries its own codec
+and an update hook that fills in identifiers and refuses, when the update is written, the removal of
+an identifier that is neither in the state nor written earlier in the update.
 
 ## Runtime (`LangGraph.Runtime`)
 
@@ -78,7 +103,9 @@ one; `overrideRuntime` replaces the named fields exactly, including with nothing
   (mapping to mapping, list to list). An unknown tool gives the error message
   `Error: <name> is not a valid tool, try one of [<names>].`. Invalid arguments are reported as an
   error message by default and a raising tool propagates; the error policy can catch everything,
-  use a fixed text, catch listed types, format with a function, or catch nothing.
+  use a fixed text, catch listed types, format with a function, or catch nothing. A failure a tool
+  returns and an exception a tool throws are treated alike (the type name of the exception is its
+  kind); an exception the policy does not catch is thrown again as it is.
   `toolsCondition` returns `tools` when the last message is an assistant message with tool calls and
   `__end__` otherwise.
 - **`LangGraph.Prebuilt.Validation`**: `validationNode` checks the tool calls of the last assistant
@@ -87,8 +114,13 @@ one; `overrideRuntime` replaces the named fields exactly, including with nothing
 - **`LangGraph.Prebuilt.Agent`**: `createReactAgent` assembles the `agent` and `tools` loop from a
   chat model, tools and options (prompt as text, message or function, response format, `v1` or `v2`
   routes, pre/post-model hooks, checkpointer, store, interrupts, name and debug). The state schema
-  must hold `messages` and `remaining_steps`, plus `structured_response` with a response format. A
-  return-direct tool ends the run, and the agent stops when the remaining-step limit is reached.
-  Every tool call in the history must have a result before the model is called.
+  must hold `messages` and `remaining_steps`, plus `structured_response` (a channel) with a response
+  format; `agentStateSchema` and `agentResponseSchema` provide them, with `agentStateOptions` and
+  `agentResponseOptions` as ready options. The `v2` route sends one task per tool call, each with its
+  call and the state, so each tool runs once; a command a tool returns keeps its update and its
+  `goto`. A return-direct tool ends the run, and the agent stops when the remaining-step limit is
+  reached. Every tool call in the history must have a result before the model is called. `runAgent`
+  runs a compiled agent with its checkpointer, store and interrupt lists; the model and the tools
+  receive the runtime of the run.
 - **`LangGraph.Prebuilt.Interrupt`**: the human-review records `HumanInterruptConfig`,
   `ActionRequest`, `HumanInterrupt` and `HumanResponse`.

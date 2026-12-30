@@ -97,7 +97,7 @@ spec = describe "LangGraph.Graph.State" $ do
         g = ok (setNodeDefaults noDefaults {defaultTimeout = Just dflt} g1)
     [(n, nodeTimeout x) | (n, x) <- resolvedNodes g]
       `shouldBe` [("own", Just own), ("plain", Just dflt)]
-  it "a join waits for both sources" $ do
+  it "a join is recorded as one barrier over its sources (the run is in RunSpec)" $ do
     let g0 = ok (addNode "a" (stateNode body) (newStateGraph schema))
         g1 = ok (addNode "b" (stateNode body) g0)
         g2 = ok (addNode "c" (stateNode body) g1)
@@ -132,7 +132,7 @@ spec = describe "LangGraph.Graph.State" $ do
     map fst (graphBranches g) `shouldBe` ["agent"]
     runBranch b () >>= (`shouldBe` Right ["tools"])
     runBranch b {branchPathMap = Just (PathMap [])} () >>= (`shouldBe` Left (UnknownRouteKey "tools"))
-  it "a list of route keys schedules several targets" $ do
+  it "a list of route keys is translated to its targets in order (the run is in RunSpec)" $ do
     let b = BranchSpec "route" (\_ -> pure ["left", "right"]) Nothing
     runBranch b () >>= (`shouldBe` Right ["left", "right"])
     let pm = PathMap [("l", "left"), ("r", "right")]

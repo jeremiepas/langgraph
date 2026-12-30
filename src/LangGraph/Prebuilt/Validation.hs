@@ -122,6 +122,7 @@ validationNode options validators input = do
 readInput :: Text -> ToolNodeInput -> Either Text (InputShape, [ToolCall])
 readInput key input = case input of
   InputToolCalls calls -> Right (ShapeMapping, calls)
+  InputToolCallsWithState calls _ -> Right (ShapeMapping, calls)
   InputMessages messages -> (,) ShapeList <$> lastCalls messages
   InputMapping value -> fromObject value
   InputState value -> fromObject value

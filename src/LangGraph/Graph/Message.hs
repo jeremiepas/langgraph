@@ -5,7 +5,11 @@
 {-# OPTIONS_GHC -Wno-orphans #-}
 -- | The message roles, statuses, the add-messages reducer and the messages state.
 --
--- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
+-- A message-like value, such as a @(role, text)@ pair or an object with
+-- @role@, @content@ and an optional @id@, is converted to a message wherever a
+-- message is accepted, and a message without an identifier receives a unique
+-- one when it enters the state ('addMessagesIO' and the update hook of
+-- 'messagesState').
 --
 -- This module re-exports the public names of 'LangChain.Core.Messages.Types'.
 -- New code may import the message, role and tool-call types and their accessors
@@ -55,8 +59,22 @@ module LangGraph.Graph.Message
   -- ^ Add message chunks of one type into the first chunk.
   , MessageUpdate (..)
   -- ^ The shape of one update a caller writes to a message list.
+  , MessageLike (..)
+  -- ^ A value accepted in place of a message: a pair, an object or a message.
   , addMessages
   -- ^ The add-messages reducer over a message list.
+  , addMessage
+  -- ^ The add-messages reducer with a single message in place of a list.
+  , addMessagesIO
+  -- ^ The add-messages reducer over message-like values, filling in identifiers.
+  , ensureMessageId
+  -- ^ Give a message a unique identifier when it has none.
+  , messagesField
+  -- ^ The @messages@ field of a state, for a state with more fields.
+  , messagesFromValue
+  -- ^ Read the message-like values of a JSON @messages@ entry as messages.
+  , prepareMessagesValue
+  -- ^ Complete the @messages@ key of a JSON update against the state's messages.
   , MessagesState (..)
   -- ^ The messages state: one field holding the message list.
   , MessagesUpdate (..)
@@ -66,18 +84,27 @@ module LangGraph.Graph.Message
   ) where
 
 import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.ByteString.Lazy as ByteStringLazy
 import Data.List (findIndex)
 import qualified Data.Set as Set
 import Data.Text (Text)
+import qualified Data.Text as Text
 import LangChain.Core.Messages (messageFromValue, messageToValue)
-import LangChain.Core.Messages.Base (MessageError (..))
+import LangChain.Core.Messages.Base (MessageError (..), ensureId, setMessageId)
+import LangChain.Core.Messages.Utils (MessageLike (..), toMessages)
+import qualified LangChain.Core.Messages.AI as AIModule
+import qualified LangChain.Core.Messages.Chat as ChatModule
+import qualified LangChain.Core.Messages.Function as FunctionModule
+import qualified LangChain.Core.Messages.Human as HumanModule
+import qualified LangChain.Core.Messages.System as SystemModule
+import qualified LangChain.Core.Messages.Tool as ToolModule
 import LangChain.Core.Messages.Modifier (RemoveMessage (..))
 import LangGraph.Channels.BinaryOperatorAggregate
   ( BinaryOperatorAggregate
   , newBinaryOperatorAggregate
   )
-import LangGraph.Channels.Declare (mkField, mkStateSpec)
+import LangGraph.Channels.Declare (SomeField, mkField, mkStateSpec)
 import LangGraph.Checkpoint.Serde.Base
   ( SerdeType (..)
   , TypeTag (..)
@@ -90,6 +117,8 @@ import LangGraph.Graph.Schema
   , FieldInfo (..)
   , GraphSchema
   , mkGraphSchema
+  , withStateCodec
+  , withUpdateHook
   )
 import qualified LangGraph.Types as Types
 import LangChain.Core.Messages.Types
@@ -158,7 +187,13 @@ addMessages previous updates = go previous Set.empty updates
           Nothing
             | Set.member identifier removed -> go current removed rest
             | otherwise ->
-                Left (MessageError ("Deletion of id " <> identifier <> " not found"))
+                Left
+                  ( MessageError
+                      ( "Attempting to delete a message with an ID that doesn't exist ('"
+                          <> identifier
+                          <> "')"
+                      )
+                  )
       MessageUpdateMessage message ->
         case messageId message of
           Nothing -> go (current ++ [message]) removed rest
@@ -209,20 +244,123 @@ mergeMessages :: [Message] -> [Message] -> [Message]
 mergeMessages previous new =
   either (const previous) id (addMessages previous (messagesToUpdates new))
 
+-- | The add-messages reducer with a single message in place of a list.
+addMessage :: [Message] -> Message -> Either MessageError [Message]
+addMessage previous message = addMessages previous (messagesToUpdates [message])
+
+-- | Replace the identifier of a message. A removal marker keeps the identifier
+--   it names.
+withMessageId :: Text -> Message -> Message
+withMessageId i message = case message of
+  MessageHuman m -> MessageHuman m {HumanModule.humanMessageBase = set (HumanModule.humanMessageBase m)}
+  MessageSystem m -> MessageSystem m {SystemModule.systemMessageBase = set (SystemModule.systemMessageBase m)}
+  MessageAI m -> MessageAI m {AIModule.aiMessageBase = set (AIModule.aiMessageBase m)}
+  MessageTool m -> MessageTool m {ToolModule.toolMessageBase = set (ToolModule.toolMessageBase m)}
+  MessageChat m -> MessageChat m {ChatModule.chatMessageBase = set (ChatModule.chatMessageBase m)}
+  MessageFunction m -> MessageFunction m {FunctionModule.functionMessageBase = set (FunctionModule.functionMessageBase m)}
+  MessageRemove _ -> message
+  where
+    set = setMessageId (Just i)
+
+-- | Give a message a unique identifier when it has none or an empty one; a
+--   message that already has an identifier keeps it, and so does a removal
+--   marker.
+ensureMessageId :: Message -> IO Message
+ensureMessageId message@(MessageRemove _) = pure message
+ensureMessageId message = case messageId message of
+  Just i | not (Text.null i) -> pure message
+  _ -> (`withMessageId` message) <$> ensureId Nothing
+
+-- | The add-messages reducer over message-like values. Every value is
+--   converted to a message, a message without an identifier receives a unique
+--   one, and the reducer is applied to the previous list; the previous list
+--   gets identifiers too.
+addMessagesIO :: [Message] -> [MessageLike] -> IO (Either MessageError [Message])
+addMessagesIO previous likes = case toMessages likes of
+  Left failure -> pure (Left failure)
+  Right messages -> do
+    previous' <- mapM ensureMessageId previous
+    messages' <- mapM ensureMessageId messages
+    pure (addMessages previous' (messagesToUpdates messages'))
+
+-- | Read the @messages@ value of an update as messages. A list holds
+--   message-like values (a pair is a two-element list inside it); a single
+--   object or text stands for one message.
+messagesFromValue :: Aeson.Value -> Either Text [Message]
+messagesFromValue value = case value of
+  Aeson.Array items -> convert (foldr (:) [] items)
+  single -> convert [single]
+  where
+    convert vs = do
+      likes <- traverse readLike vs
+      either (\(MessageError reason) -> Left reason) Right (toMessages likes)
+    readLike v = case Aeson.fromJSON v of
+      Aeson.Success like -> Right like
+      Aeson.Error reason -> Left (Text.pack reason)
+
+-- | Read a partial update of the messages state from JSON: an object whose
+--   @messages@ key holds message-like values; a missing key leaves the field
+--   alone.
+decodeMessagesUpdate :: Aeson.Value -> Either Text MessagesUpdate
+decodeMessagesUpdate (Aeson.Object o) = case KeyMap.lookup "messages" o of
+  Nothing -> Right (MessagesUpdate Nothing)
+  Just v -> (\ms -> MessagesUpdate (Just [Types.ChannelUpdateValue ms])) <$> messagesFromValue v
+decodeMessagesUpdate _ = Left "expected an object with a messages key"
+
+-- | Complete an update of the messages state before it is written: every
+--   message gets an identifier, and a removal of an identifier that is neither
+--   in the state nor written earlier in the update is refused naming it.
+prepareMessagesUpdate :: MessagesState -> Aeson.Value -> IO (Either Text Aeson.Value)
+prepareMessagesUpdate (MessagesState previous) = prepareMessagesValue previous
+
+-- | Complete the @messages@ key of a JSON update against the messages already
+--   in the state: the message-like values are converted, every message gets an
+--   identifier, and a removal of an identifier that is neither in the state nor
+--   written earlier in the update is refused naming it. The other keys of the
+--   update, and an update with no @messages@ key, are left as they are.
+prepareMessagesValue :: [Message] -> Aeson.Value -> IO (Either Text Aeson.Value)
+prepareMessagesValue previous v = case v of
+  Aeson.Object o | Just raw <- KeyMap.lookup "messages" o -> case messagesFromValue raw of
+    Left reason -> pure (Left reason)
+    Right messages0 -> do
+      messages <- mapM ensureMessageId messages0
+      pure $ case addMessages previous (messagesToUpdates messages) of
+        Left (MessageError reason) -> Left reason
+        Right _ -> Right (Aeson.Object (KeyMap.insert "messages" (Aeson.toJSON (map messageToValue messages)) o))
+  _ -> pure (Right v)
+
 -- | The graph schema of the messages state: one @messages@ field held by a
 --   binary-operator aggregate channel using 'addMessages', starting empty.
+--   It is usable as it is: its codec reads an update from an object with a
+--   @messages@ key of message-like values, writes the state the same way, and
+--   its update hook fills in identifiers and refuses the removal of an unknown
+--   identifier.
 messagesState :: GraphSchema MessagesState MessagesUpdate ()
 messagesState =
+  withUpdateHook prepareMessagesUpdate $
+    withStateCodec
+      (\(MessagesState ms) -> Aeson.object ["messages" Aeson..= map messageToValue ms])
+      decodeMessagesUpdate $
   mkGraphSchema
     ( mkStateSpec
         (MessagesState [])
-        [ mkField
-            "messages"
-            (newBinaryOperatorAggregate mergeMessages (Just []) :: BinaryOperatorAggregate [Message])
-            (\_ messages -> MessagesState messages)
-            []
-            messagesUpdateMessages
-            (loadsTyped defaultSerdeConfig)
-        ]
+        [messagesField (\_ messages -> MessagesState messages) messagesUpdateMessages]
     )
     [FieldInfo "messages" BinaryOperatorKind Nothing]
+
+-- | The @messages@ field of a state: a binary-operator aggregate channel using
+--   'addMessages', starting empty. It takes the setter of the state record and
+--   the extraction of the field's writes from the update record, so a state
+--   with more fields than 'MessagesState' declares the same field.
+messagesField ::
+  (s -> [Message] -> s) ->
+  (u -> Maybe [Types.ChannelUpdate [Message]]) ->
+  SomeField s u
+messagesField set updates =
+  mkField
+    "messages"
+    (newBinaryOperatorAggregate mergeMessages (Just []) :: BinaryOperatorAggregate [Message])
+    set
+    []
+    updates
+    (loadsTyped defaultSerdeConfig)

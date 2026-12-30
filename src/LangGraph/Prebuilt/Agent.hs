@@ -15,21 +15,24 @@
 -- before the model is called.
 --
 -- The @tools@ node runs the tool node on the state; a hook is a node that runs
--- before or after the model. The @v2@ route returns one @tools@ key per tool
--- call, so one task is scheduled per call; the tool messages of that route
--- carry an identifier built from the call, so a call run by two tasks is
--- written once.
---
--- The API is defined by the @a2a-langgraph-state-graph@ change; the task steps fill it.
+-- before or after the model. The @v2@ route sends one task per tool call, each
+-- carrying its call and the state, so every tool runs once. A command a tool
+-- returns keeps its update and its @goto@. The model and the tools receive the
+-- runtime of the run: its context and the store the agent is run with.
+-- 'runAgent' runs a compiled agent with its checkpointer, store and
+-- breakpoints.
 module LangGraph.Prebuilt.Agent
   ( AgentError (..)
   , AgentOptions (..)
   , agentOptions
+  , agentStateOptions
+  , agentResponseOptions
   , requiredStateKeys
   , checkStateSchema
   , CompiledAgent (..)
   , createReactAgent
   , compileAgent
+  , runAgent
   , needMoreSteps
   , assemblePrompt
   , chatHistoryError
@@ -39,16 +42,19 @@ module LangGraph.Prebuilt.Agent
   ) where
 
 import Control.Exception (Exception, throwIO)
-import Data.Aeson (Value, object, (.=))
+import Data.Aeson (Value (..), object, (.=))
+import qualified Data.Aeson.KeyMap as KeyMap
+import Data.Foldable (toList)
 import Data.Maybe (isJust, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
+import qualified Data.Vector as Vector
 import LangChain.Core.Messages.AI (newAIMessage)
+import LangChain.Core.Messages.Tool (toolCallFromJson, toolCallToJson)
 import LangGraph.Checkpoint.Base (CheckpointSaver)
 import LangGraph.Store.Base (Store)
-import LangChain.Core.Messages.Base (Content (..), emptyBaseMessage, setMessageId)
-import LangChain.Core.Messages.Tool (ToolMessage (..))
+import LangChain.Core.Messages.Base (Content (..), emptyBaseMessage)
 import LangChain.Core.Messages.System (SystemMessage (..))
 import LangChain.Core.Messages (messageToValue)
 import LangGraph.Graph.Message
@@ -61,20 +67,35 @@ import LangGraph.Graph.Message
   , messageToolCalls
   )
 import LangGraph.Graph.Schema (FieldInfo (..), GraphSchema, schemaChannels, schemaEncodeState, schemaManaged)
+import LangGraph.Graph.Run (GraphResult, RunSettings (..), defaultRunSettings, invokeGraph, newGraphSaver)
 import LangGraph.Graph.State
   ( BranchSpec (..)
   , CompiledGraph
+  , FanoutSpec (..)
   , NodeBody
+  , Route (..)
+  , TaskContext (..)
+  , TaskOutput (..)
   , addConditionalEdges
   , addEdge
+  , addFanoutEdges
   , addNode
   , compileGraph
   , endNode
   , newStateGraph
   , setEntryPoint
   , stateNode
+  , stateNodeTask
   )
-import LangGraph.Prebuilt.Model (ChatModel (..), Prompt (..))
+import LangGraph.Prebuilt.Model
+  ( AgentState (..)
+  , AgentStateWithResponse (..)
+  , AgentUpdate
+  , ChatModel (..)
+  , Prompt (..)
+  , agentResponseSchema
+  , agentStateSchema
+  )
 import LangGraph.Prebuilt.Tool (Tool (..))
 import LangGraph.Prebuilt.ToolNode
   ( ToolNodeInput (..)
@@ -84,7 +105,8 @@ import LangGraph.Prebuilt.ToolNode
   , mkToolNode
   , runToolNode
   )
-import LangGraph.Runtime (defaultRuntime)
+import LangGraph.Runtime (runtimeFromConfig)
+import LangGraph.Types (Command (..), CommandTarget (..), Goto (..), Send (..))
 
 -- | An error of the agent: a refused prompt or a refused chat history.
 newtype AgentError = AgentError Text
@@ -173,8 +195,10 @@ data AgentOptions s u c = AgentOptions
     agentPreModelHook :: Maybe (NodeBody s)
   , -- | A node that runs after each model call (@post_model_hook@), if any.
     agentPostModelHook :: Maybe (NodeBody s)
-  , -- | Read the remaining-step counter of the state; the default never limits.
-    agentRemainingSteps :: s -> Int
+  , -- | Read the remaining-step counter of the state. A run fills it in when the
+    --   schema declares it with 'LangGraph.Graph.Schema.withRemainingSteps', as
+    --   the schemas of "LangGraph.Prebuilt.Model" do; the default never limits.
+    agentStepsLeft :: s -> Int
   , -- | The checkpointer the graph is run with, if any.
     agentCheckpointer :: Maybe (CheckpointSaver Value)
   , -- | The store the graph is run with, if any.
@@ -222,6 +246,21 @@ agentOptions model tools schema getMessages =
   AgentOptions model tools schema getMessages Nothing Nothing "v2" Nothing Nothing
     (const maxBound) Nothing Nothing Nothing False [] []
 
+-- | The options of an agent over 'AgentState', whose remaining-step counter a
+-- run fills in.
+agentStateOptions :: ChatModel -> [Tool] -> AgentOptions AgentState AgentUpdate ()
+agentStateOptions model tools =
+  (agentOptions model tools agentStateSchema agentMessages) {agentStepsLeft = agentRemainingSteps}
+
+-- | The options of an agent over 'AgentStateWithResponse' that asks for a
+-- structured response of the given JSON schema.
+agentResponseOptions :: ChatModel -> [Tool] -> Value -> AgentOptions AgentStateWithResponse AgentUpdate ()
+agentResponseOptions model tools format =
+  (agentOptions model tools agentResponseSchema agentRespMessages)
+    { agentStepsLeft = agentRespRemainingSteps
+    , agentResponseFormat = Just format
+    }
+
 -- | The keys the state schema must hold: @messages@, @remaining_steps@ and,
 -- when a response format is given, @structured_response@.
 requiredStateKeys :: Bool -> [Text]
@@ -242,8 +281,12 @@ checkStateSchema withResponse schema
             )
         )
   where
-    declared = map infoName (schemaChannels schema ++ schemaManaged schema)
-    missing = [k | k <- requiredStateKeys withResponse, k `notElem` declared]
+    channels = map infoName (schemaChannels schema)
+    -- the counter may be a managed value; the others must be channels that can hold a value
+    declared k
+      | k == "remaining_steps" = k `elem` channels || k `elem` map infoName (schemaManaged schema)
+      | otherwise = k `elem` channels
+    missing = filter (not . declared) (requiredStateKeys withResponse)
 
 -- | Build the agent graph from a chat model and options.
 --
@@ -282,40 +325,56 @@ compileAgent opts = do
       model = if null tools then agentModel opts else chatBindTools (agentModel opts) tools
       getMessages = agentGetMessages opts
       notice = MessageAI (newAIMessage (emptyBaseMessage (TextContent needMoreSteps)) [] [] Nothing)
-      reply1 m = pure (object ["messages" .= [messageToValue m]])
-      agentBody st
-        | agentRemainingSteps opts st < 1 = reply1 notice
+      reply1 m = pure (TaskOutput (object ["messages" .= [messageToValue m]]) [])
+      agentBody task st
+        | agentStepsLeft opts st < 1 = reply1 notice
         | otherwise = do
             input <- modelInput (agentPrompt opts) (getMessages st)
-            reply <- chatInvoke model input defaultRuntime
-            if agentRemainingSteps opts st < 2 && not (null (messageToolCalls reply))
+            reply <- chatInvoke model input (runtimeFromConfig (taskConfig task))
+            if agentStepsLeft opts st < 2 && not (null (messageToolCalls reply))
               then reply1 notice
               else reply1 reply
-      structuredBody schemaValue st = do
-        value <- chatStructured model schemaValue (getMessages st) defaultRuntime
-        pure (object ["structured_response" .= value])
+      structuredBody schemaValue task st = do
+        value <- chatStructured model schemaValue (getMessages st) (runtimeFromConfig (taskConfig task))
+        pure (TaskOutput (object ["structured_response" .= value]) [])
       structuredName = "generate_structured_response"
       afterAgent = maybe endNode (const structuredName) format
       entry = maybe "agent" (const "pre_model_hook") (agentPreModelHook opts)
       modelSide = maybe "agent" (const "post_model_hook") (agentPostModelHook opts)
       toolsNode = mkToolNode tools
       perCall = agentVersion opts == "v2"
-      toolsBody st = do
-        out <- runToolNode toolsNode defaultRuntime (InputState (schemaEncodeState (agentSchema opts) st))
-        pure (object ["messages" .= map (messageToValue . stamp perCall) (outputMessages out)])
+      -- a task of the v2 route carries one call and the state; any other task
+      -- runs the calls of the last assistant message
+      toolsBody task st = do
+        let stateValue = schemaEncodeState (agentSchema opts) st
+            input = case taskSend task >>= sendCall of
+              Just (call, sent) -> InputToolCallsWithState [call] sent
+              Nothing -> InputState stateValue
+        out <- runToolNode toolsNode (runtimeFromConfig (taskConfig task)) input
+        pure (toolsOutput out)
       direct = [toolName t | t <- tools, toolReturnDirect t]
       routeModel st = pure $ case reverse (getMessages st) of
         m : _
           | messageRole m == Assistant
           , calls@(_ : _) <- messageToolCalls m ->
-              if perCall then map (const "tools") calls else ["tools"]
-        _ -> [afterAgent]
+              if perCall
+                then [RouteSend "tools" (object ["tool_call" .= toolCallToJson c, "state" .= schemaEncodeState (agentSchema opts) st]) | c <- calls]
+                else [RouteTo "tools"]
+        _ -> [RouteTo afterAgent]
       routeTools st =
         let answered = takeWhile ((/= Assistant) . messageRole) (reverse (getMessages st))
          in pure [if any (maybe False (`elem` direct) . messageName) answered then endNode else entry]
       branch f = BranchSpec "route" f Nothing
+      -- the v1 route names one key; the v2 route returns one send per call
+      addModelRoute g
+        | perCall = addFanoutEdges modelSide (FanoutSpec "route" routeModel) g
+        | otherwise =
+            addConditionalEdges modelSide (branch (fmap (map routeKey) . routeModel)) g
+      routeKey r = case r of
+        RouteTo n -> n
+        RouteSend n _ -> n
       built = do
-        g0 <- addNode "agent" (stateNode agentBody) (newStateGraph (agentSchema opts))
+        g0 <- addNode "agent" (stateNodeTask agentBody) (newStateGraph (agentSchema opts))
         g1 <- case agentPreModelHook opts of
           Nothing -> Right g0
           Just hook -> addNode "pre_model_hook" (stateNode hook) g0 >>= addEdge "pre_model_hook" "agent"
@@ -326,13 +385,13 @@ compileAgent opts = do
         g4 <- case format of
           Nothing -> Right g3
           Just fmt -> do
-            g <- addNode structuredName (stateNode (structuredBody fmt)) g3
+            g <- addNode structuredName (stateNodeTask (structuredBody fmt)) g3
             addEdge structuredName endNode g
         if null tools
           then addEdge modelSide afterAgent g4
           else do
-            g5 <- addNode "tools" (stateNode toolsBody) g4
-            g6 <- addConditionalEdges modelSide (branch routeModel) g5
+            g5 <- addNode "tools" (stateNodeTask toolsBody) g4
+            g6 <- addModelRoute g5
             if null direct
               then addEdge "tools" entry g6
               else addConditionalEdges "tools" (branch routeTools) g6
@@ -355,16 +414,59 @@ compileAgent opts = do
   where
     format = agentResponseFormat opts
 
--- | The tool messages of a tool node output.
-outputMessages :: ToolNodeOutput -> [Message]
-outputMessages out = case out of
-  OutputList os -> [m | ToolOutputMessage m <- os]
-  OutputMapping _ ms -> ms
-  OutputUpdates us -> [m | UpdateMessage _ m <- us]
+-- | Read the call and the state a @v2@ task was sent with.
+sendCall :: Value -> Maybe (ToolCall, Value)
+sendCall (Object o) = do
+  raw <- KeyMap.lookup "tool_call" o
+  call <- either (const Nothing) Just (toolCallFromJson raw)
+  pure (call, maybe Null id (KeyMap.lookup "state" o))
+sendCall _ = Nothing
 
--- | Give a tool message an identifier built from its call, when asked, so the
--- same call run by two tasks writes one message.
-stamp :: Bool -> Message -> Message
-stamp True (MessageTool tm) =
-  MessageTool tm {toolMessageBase = setMessageId (Just ("tool-" <> toolMessageCallId tm)) (toolMessageBase tm)}
-stamp _ m = m
+-- | The update and the routes a tool node output gives. The tool messages, in
+-- call order, and the messages of the updates of the commands go to the
+-- @messages@ entry; any other entry of a command update is kept, a later one
+-- winning, and the @goto@ of a command becomes a route. A command for the
+-- parent graph has no place in this graph and is left out.
+toolsOutput :: ToolNodeOutput -> TaskOutput
+toolsOutput out = TaskOutput (Object (KeyMap.insert "messages" (Array (Vector.fromList messages)) others)) routes
+  where
+    items = case out of
+      OutputList os -> map fromOutput os
+      OutputMapping _ ms -> map (Left . messageToValue) ms
+      OutputUpdates us -> map fromUpdate us
+    fromOutput (ToolOutputMessage m) = Left (messageToValue m)
+    fromOutput (ToolOutputCommand c) = Right c
+    fromUpdate (UpdateMessage _ m) = Left (messageToValue m)
+    fromUpdate (UpdateCommand c) = Right c
+    commands = [c | Right c <- items, commandGraph c /= Just ParentGraph]
+    messages =
+      concat
+        [ either pure (maybe [] (\v -> arrayOf (KeyMap.lookup "messages" v)) . updateObject) item
+        | item <- keep items
+        ]
+    keep = filter (either (const True) ((/= Just ParentGraph) . commandGraph))
+    updateObject c = case commandUpdate c of
+      Just (Object o) -> Just o
+      _ -> Nothing
+    arrayOf (Just (Array xs)) = toList xs
+    arrayOf _ = []
+    others = KeyMap.delete "messages" (foldr KeyMap.union KeyMap.empty (reverse [o | c <- commands, Just o <- [updateObject c]]))
+    routes = concatMap (routesOf . commandGoto) commands
+    routesOf (GotoNodes ns) = map RouteTo ns
+    routesOf (GotoSends ss) = [RouteSend (sendNode s) (sendArg s) | s <- ss]
+
+-- | Run a compiled agent on a JSON input, an update of its state such as
+-- @{"messages": [["user", "hi"]]}@, in the given thread. The run uses the
+-- checkpointer, the store and the interrupt lists the agent was compiled with;
+-- without a checkpointer it uses a fresh in-memory one.
+runAgent :: Text -> CompiledAgent s u c -> Value -> IO (GraphResult s)
+runAgent thread agent input = do
+  saver <- maybe newGraphSaver pure (caCheckpointer agent)
+  invokeGraph
+    (defaultRunSettings saver thread)
+      { runStore = caStore agent
+      , runInterruptBefore = caInterruptBefore agent
+      , runInterruptAfter = caInterruptAfter agent
+      }
+    (caGraph agent)
+    input

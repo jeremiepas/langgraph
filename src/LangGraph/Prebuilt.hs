@@ -12,11 +12,14 @@ module LangGraph.Prebuilt
   ( module LangGraph.Prebuilt.Agent
   , module LangGraph.Prebuilt.Interrupt
   , ChatModel (..)
-  , AgentState (AgentState, agentMessages)
+  , AgentState (..)
   , AgentStateWithResponse (..)
+  , AgentUpdate (..)
   , Prompt (..)
   , mkChatModel
   , scriptedModel
+  , agentStateSchema
+  , agentResponseSchema
   , module LangGraph.Prebuilt.Tool
   , module LangGraph.Prebuilt.ToolNode
   , module LangGraph.Prebuilt.Validation
@@ -25,10 +28,13 @@ module LangGraph.Prebuilt
 import LangGraph.Prebuilt.Agent
 import LangGraph.Prebuilt.Interrupt
 import LangGraph.Prebuilt.Model
-  ( AgentState (AgentState, agentMessages)
+  ( AgentState (..)
   , AgentStateWithResponse (..)
+  , AgentUpdate (..)
   , ChatModel (..)
   , Prompt (..)
+  , agentResponseSchema
+  , agentStateSchema
   , mkChatModel
   , scriptedModel
   )
