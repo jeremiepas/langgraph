@@ -71,6 +71,7 @@ documentation of each module gives the exact signatures.
 | [Task execution](https://github.com/jeremiepas/langgraph/blob/main/docs/task-execution.md) | Running the tasks of a step, the background executor, the scratchpad, managed values and graph validation |
 | [The superstep loop](https://github.com/jeremiepas/langgraph/blob/main/docs/pregel-loop.md) | Planning, ticking and stopping a run, interrupts, state, history, subgraphs and replay |
 | [Streaming a graph run](https://github.com/jeremiepas/langgraph/blob/main/docs/streaming.md) | Typed stream parts, protocol events, projections and back-pressure |
+| [State graphs and the prebuilt agent](https://github.com/jeremiepas/langgraph/blob/main/docs/state-graph.md) | Declaring a typed state schema, building and compiling a `StateGraph`, message state, the runtime and the prebuilt tool-calling agent |
 | [Checkpoints](https://github.com/jeremiepas/langgraph/blob/main/docs/checkpoints.md) | The checkpoint record, the saver interface, the in-memory and SQLite savers |
 | [Checkpoint saver conformance](https://github.com/jeremiepas/langgraph/blob/main/docs/checkpoint-conformance.md) | A test suite and a validation report for any checkpoint saver |
 | [Serialization](https://github.com/jeremiepas/langgraph/blob/main/docs/serialization.md) | The typed serializer of checkpoints, and the JSON form of LangChain objects |

@@ -148,6 +148,14 @@ import LangGraph.Pregel.RunnerSpec qualified as PregelRunnerSpec
 import LangGraph.Pregel.TimeoutSpec qualified as PregelTimeoutSpec
 import LangGraph.Pregel.ValidateSpec qualified as PregelValidateSpec
 import LangGraph.Pregel.WriteSpec qualified as PregelWriteSpec
+import LangGraph.Graph.SchemaSpec qualified as GraphSchemaSpec
+import LangGraph.Graph.StateSpec qualified as GraphStateSpec
+import LangGraph.Graph.RunSpec qualified as GraphRunSpec
+import LangGraph.PrebuiltIntegrationSpec qualified as PrebuiltIntegrationSpec
+import LangGraph.Prebuilt.AgentSpec qualified as PrebuiltAgentSpec
+import LangGraph.Prebuilt.InterruptSpec qualified as PrebuiltInterruptSpec
+import LangGraph.Prebuilt.ToolSpec qualified as PrebuiltToolSpec
+import LangGraph.Prebuilt.ModelSpec qualified as PrebuiltModelSpec
 import LangGraph.Retry.RetrySpec qualified as RetrySpec
 import LangGraph.ScratchpadSpec qualified as ScratchpadSpec
 import LangGraph.Stream.MuxSpec qualified as StreamMuxSpec
@@ -343,6 +351,14 @@ main = hspec $ do
   PregelReplaySpec.spec
   PregelSubgraphSpec.spec
   PregelTaskStatusSpec.spec
+  GraphSchemaSpec.spec
+  GraphStateSpec.spec
+  GraphRunSpec.spec
+  PrebuiltAgentSpec.spec
+  PrebuiltIntegrationSpec.spec
+  PrebuiltInterruptSpec.spec
+  PrebuiltToolSpec.spec
+  PrebuiltModelSpec.spec
   RetrySpec.spec
   ScratchpadSpec.spec
   StreamMuxSpec.spec

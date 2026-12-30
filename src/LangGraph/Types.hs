@@ -33,12 +33,16 @@ module LangGraph.Types (
     CacheKey (..),
     RecursionLimit (..),
     ConfigValue (..),
-    RunConfig (..)
+    RunConfig (..),
+    ExecutionInfo (..),
+    RunControl (..),
+    Runtime (..)
   ) where
 
 import Control.Exception (Exception, SomeException)
 import qualified Data.Aeson as Aeson
 import Data.ByteString (ByteString)
+import Data.IORef (IORef)
 import Data.Map (Map)
 import Data.Text (Text)
 import Data.Time.Clock (NominalDiffTime)
@@ -433,6 +437,57 @@ data RunConfig = RunConfig
     configStore :: Maybe Store
   , -- | The writer of the streamed events of the run, called with each event.
     configStreamWriter :: Value -> IO ()
+  , -- | The runtime value of the run, or 'Nothing' when the loop has not set one.
+    configRuntime :: Maybe Runtime
+  }
+
+-- | The execution information of the task a node runs in, following the Python
+-- @ExecutionInfo@.
+data ExecutionInfo = ExecutionInfo
+  { -- | The identifier of the current checkpoint, when there is one.
+    executionCheckpointId :: Maybe Text
+  , -- | The checkpoint namespace of the task.
+    executionCheckpointNs :: Text
+  , -- | The identifier of the task.
+    executionTaskId :: Text
+  , -- | The identifier of the thread, when the run has one.
+    executionThreadId :: Maybe Text
+  , -- | The identifier of the run, when it has one.
+    executionRunId :: Maybe Text
+  , -- | The attempt number of the node, starting at 1.
+    executionNodeAttempt :: Int
+  , -- | The time of the first attempt in seconds since the epoch, when known.
+    executionNodeFirstAttemptTime :: Maybe Double
+  }
+  deriving stock (Eq, Show)
+
+-- | The run control shared by the steps of a run: a drain request with its
+-- reason, following the Python @RunControl@. Two controls are equal when they
+-- are the same cell.
+newtype RunControl = RunControl
+  { -- | The drain reason, 'Nothing' until a drain has been requested.
+    runControlDrain :: IORef (Maybe Text)
+  }
+  deriving stock (Eq)
+
+-- | The run-time value a node receives, following the Python @Runtime@.
+--
+-- The record is not 'Eq' or 'Show': the writer and heartbeat are functions.
+data Runtime = Runtime
+  { -- | The context value of the run, or 'Nothing' when there is none.
+    runtimeContext :: Maybe Value
+  , -- | The store of the run, or 'Nothing' when there is none.
+    runtimeStore :: Maybe Store
+  , -- | The stream writer, called with each custom event.
+    runtimeStreamWriter :: Value -> IO ()
+  , -- | The heartbeat, called by a long-running node.
+    runtimeHeartbeat :: IO ()
+  , -- | The previous return value of the entrypoint, or 'Nothing'.
+    runtimePrevious :: Maybe Value
+  , -- | The execution information, or 'Nothing' when it is not set.
+    runtimeExecutionInfo :: Maybe ExecutionInfo
+  , -- | The run control, or 'Nothing' when the run has none.
+    runtimeControl :: Maybe RunControl
   }
 
 -- | One segment of a task's path.
