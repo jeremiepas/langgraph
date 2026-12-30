@@ -70,7 +70,10 @@ module LangGraph.Graph.Message
   , ensureMessageId
   -- ^ Give a message a unique identifier when it has none.
   , messagesField
-  -- ^ The @messages@ field of a state, for a state with more fields.
+  -- ^ The @messages@ field of a state, for a state with more fields. Its
+  --   channel alone does not assign identifiers or refuse the removal of an
+  --   unknown identifier: a schema using it MUST also add
+  --   @withUpdateHook (prepareMessagesValue ...)@.
   , messagesFromValue
   -- ^ Read the message-like values of a JSON @messages@ entry as messages.
   , prepareMessagesValue

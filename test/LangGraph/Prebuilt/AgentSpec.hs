@@ -20,7 +20,7 @@ import LangGraph.Graph.Message
   , messageText
   , messagesState
   )
-import LangGraph.Graph.Run (GraphResult (..))
+import LangGraph.Graph.Run (GraphResult (..), newGraphSaver)
 import LangGraph.Graph.State (CompiledGraph (..))
 import LangGraph.Graph.Schema (GraphSchema, mkGraphSchema)
 import LangGraph.Channels.Declare (mkStateSpec)
@@ -163,6 +163,21 @@ spec = describe "LangGraph.Prebuilt.Agent" $ do
       readMVar c1 `shouldReturn` 1
       readMVar c2 `shouldReturn` 1
       map messageText final `shouldBe` ["go", "", "tool1-out", "tool2-out", "done"]
+    it "the v2 route ends the run when a direct tool ran beside a normal one" $ do
+      c1 <- newMVar (0 :: Int)
+      c2 <- newMVar (0 :: Int)
+      final <- agentMessages <$> runWith (withVersion "v2" [counting c1 "tool1" True, counting c2 "tool2" False]) [human "go"]
+      map messageText final `shouldBe` ["go", "", "tool1-out", "tool2-out"]
+      readMVar c1 `shouldReturn` 1
+      readMVar c2 `shouldReturn` 1
+    it "the step budget restarts at every invocation of a thread" $ do
+      let model = scriptedModel (const (ai "ok" []))
+      saver <- newGraphSaver
+      ca <- either (fail . show) pure (compileAgent ((agentStateOptions model []) {agentCheckpointer = Just saver}))
+      results <- mapM (\_ -> runAgent "long" ca (inputOf [human "again"])) [1 .. 20 :: Int]
+      let final = agentMessages (graphState (last results))
+      length final `shouldBe` 40
+      map messageText final `shouldSatisfy` notElem needMoreSteps
     it "a plain answer ends the run" $ do
       c1 <- newMVar (0 :: Int)
       let model = scriptedModel (const (ai "done" []))

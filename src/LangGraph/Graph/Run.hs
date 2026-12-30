@@ -342,7 +342,11 @@ runTask settings cg name edgeWrites body ctx = do
       spec0 = schemaStateSpec schema
       known = map fst (cgNodes cg)
   spec <- either throwIO pure (maybe (Right spec0) (restoreSpec spec0) (nodeRead ctx stateChannelName))
-  let steps = fromMaybe 0 (nodeRead ctx stepsChannelName >>= Aeson.parseMaybe Aeson.parseJSON) :: Int
+  let -- the start task opens an invocation, so it counts from zero whatever
+      -- the checkpoint of an earlier invocation stored
+      steps
+        | name == startNode = 0
+        | otherwise = fromMaybe 0 (nodeRead ctx stepsChannelName >>= Aeson.parseMaybe Aeson.parseJSON) :: Int
       -- the loop refuses a step past the limit, and the step of this task is
       -- @steps@, so the steps that still may follow it are one fewer
       withSteps = schemaSetRemaining schema (runRecursionLimit settings - steps - 1)

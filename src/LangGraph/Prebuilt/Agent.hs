@@ -362,8 +362,15 @@ compileAgent opts = do
                 else [RouteTo "tools"]
         _ -> [RouteTo afterAgent]
       routeTools st =
-        let answered = takeWhile ((/= Assistant) . messageRole) (reverse (getMessages st))
-         in pure [if any (maybe False (`elem` direct) . messageName) answered then endNode else entry]
+        let (answered, before) = span ((/= Assistant) . messageRole) (reverse (getMessages st))
+            -- a v2 task sees only its own tool message, so the calls of the
+            -- assistant message are checked too: a direct tool may have run in
+            -- another task
+            calledDirect = case before of
+              m : _ | messageRole m == Assistant -> any ((`elem` direct) . toolCallName) (messageToolCalls m)
+              _ -> False
+            ranDirect = any (maybe False (`elem` direct) . messageName) answered
+         in pure [if ranDirect || calledDirect then endNode else entry]
       branch f = BranchSpec "route" f Nothing
       -- the v1 route names one key; the v2 route returns one send per call
       addModelRoute g
